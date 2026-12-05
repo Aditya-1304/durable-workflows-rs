@@ -1,7 +1,72 @@
+use std::time::Duration;
+
+use durable::{ctx::WorkflowCtx, executor, registry::Registry};
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize)]
+struct Order {
+    id: String,
+    amount_cents: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Receipt {
+    reservation: String,
+    payment: String,
+}
+
+async fn order_workflow(ctx: &mut WorkflowCtx, order: Order) -> anyhow::Result<Receipt> {
+    let reservation = ctx
+        .step("reserve_inventory", || async {
+            println!(">>> EXECUTING reserve_inventory");
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            Ok(format!("hold-{}", order.id))
+        })
+        .await?;
+
+    let payment = ctx
+        .step("charge_card", || async {
+            println!(">>> EXECUTING charge_card");
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            Ok(format!("pay-{}-{}", order.id, order.amount_cents))
+        })
+        .await?;
+
+    ctx.step("send_email", || async {
+        println!(">>> EXECUTING send_email");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        Ok(())
+    })
+    .await?;
+
+    Ok(Receipt {
+        reservation,
+        payment,
+    })
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let url = "postgres://postgres:pg@localhost:5432/postgres";
-    let _pool = durable::connect(url).await?;
-    println!("connected, migrations applied");
+    let url = std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://postgres:pg@localhost:5432/postgres".to_string());
+    let pool = durable::connect(&url).await?;
+
+    let mut registry = Registry::new();
+    registry.register("order", |ctx, order: Order| {
+        Box::pin(order_workflow(ctx, order))
+    });
+
+    match std::env::args().nth(1).as_deref() {
+        Some("start") => {
+            let input = serde_json::json!({ "id": "o-1", "amount_cents": 4999 });
+            let id = executor::start_workflow(&pool, &registry, "order", input).await?;
+            println!("workflow {id} finished");
+        }
+        Some("recover") => {
+            executor::recover(&pool, &registry).await?;
+            println!("recovery done");
+        }
+        _ => eprintln!("usage: order <start|recover>"),
+    }
     Ok(())
 }
