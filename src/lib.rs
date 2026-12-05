@@ -1,6 +1,7 @@
 use sqlx::{PgPool, postgres::PgPoolOptions};
 
 pub mod ctx;
+pub mod executor;
 pub mod registry;
 
 pub async fn connect(url: &str) -> anyhow::Result<PgPool> {
