@@ -1,3 +1,4 @@
+use crate::error::Error;
 use serde::{Serialize, de::DeserializeOwned};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -23,30 +24,53 @@ impl WorkflowCtx {
         F: FnOnce() -> Fut,
         Fut: Future<Output = anyhow::Result<T>>,
     {
+        self.run_step(name, "step", f).await
+    }
+
+    async fn run_step<T, F, Fut>(&mut self, name: &str, kind: &str, f: F) -> anyhow::Result<T>
+    where
+        T: Serialize + DeserializeOwned,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = anyhow::Result<T>>,
+    {
         let step_id = self.next_step;
         self.next_step += 1;
 
-        let saved: Option<(serde_json::Value,)> =
-            sqlx::query_as("SELECT output FROM steps WHERE workflow_id = $1 AND step_id = $2")
-                .bind(self.workflow_id)
-                .bind(step_id)
-                .fetch_optional(&self.pool)
-                .await?;
+        let saved: Option<(String, String, serde_json::Value)> = sqlx::query_as(
+            "SELECT name, kind, output FROM steps WHERE workflow_id = $1 AND step_id = $2",
+        )
+        .bind(self.workflow_id)
+        .bind(step_id)
+        .fetch_optional(&self.pool)
+        .await?;
 
-        if let Some((output,)) = saved {
+        if let Some((saved_name, saved_kind, output)) = saved {
+            if saved_name != name || saved_kind != kind {
+                return Err(Error::NonDeterminism {
+                    workflow_id: self.workflow_id,
+                    step_id,
+                    expected: saved_name,
+                    expected_kind: saved_kind,
+                    got: name.to_string(),
+                    got_kind: kind.to_string(),
+                }
+                .into());
+            }
             return Ok(serde_json::from_value(output)?);
         }
+
         let result = f().await?;
         let output = serde_json::to_value(&result)?;
 
         sqlx::query(
-            "INSERT INTO steps (workflow_id, step_id, name, output)
-                VALUES ($1, $2, $3, $4)
-                ON CONFLICT DO NOTHING",
+            "INSERT INTO steps (workflow_id, step_id, name, kind, output)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT DO NOTHING",
         )
         .bind(self.workflow_id)
         .bind(step_id)
         .bind(name)
+        .bind(kind)
         .bind(output)
         .execute(&self.pool)
         .await?;
