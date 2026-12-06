@@ -77,4 +77,21 @@ impl WorkflowCtx {
 
         Ok(result)
     }
+
+    pub async fn now(&mut self) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
+        self.run_step("durable::now", "now", || async { Ok(chrono::Utc::now()) })
+            .await
+    }
+
+    pub async fn random_u64(&mut self) -> anyhow::Result<u64> {
+        self.run_step("durable::random", "random", || async {
+            Ok(rand::random::<u64>())
+        })
+        .await
+    }
+
+    pub async fn uuid(&mut self) -> anyhow::Result<Uuid> {
+        self.run_step("durable::uuid", "uuid", || async { Ok(Uuid::new_v4()) })
+            .await
+    }
 }

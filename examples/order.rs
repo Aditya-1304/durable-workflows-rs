@@ -16,6 +16,8 @@ struct Receipt {
 }
 
 async fn order_workflow(ctx: &mut WorkflowCtx, order: Order) -> anyhow::Result<Receipt> {
+    let placed_at = ctx.now().await?;
+    println!(">>> placed_at = {placed_at}");
     let reservation = ctx
         .step("reserve_inventory", || async {
             println!(">>> EXECUTING reserve_inventory");

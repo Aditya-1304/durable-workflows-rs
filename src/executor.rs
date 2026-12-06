@@ -1,3 +1,4 @@
+use crate::error::Error;
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -47,13 +48,25 @@ pub async fn run_workflow(
             .await?;
         }
         Err(e) => {
-            sqlx::query(
-                "UPDATE workflows SET status = 'ERROR', error = $2, updated_at = now() WHERE id = $1",
-            )
-            .bind(id)
-            .bind(e.to_string())
-            .execute(pool)
-            .await?;
+            if let Some(nd @ Error::NonDeterminism { .. }) = e.downcast_ref::<Error>() {
+                tracing::error!(workflow_id = %id, "NON-DETERMINISM DETECTED, stopping workflow: {nd}");
+                sqlx::query(
+                    "UPDATE workflows SET status = 'NONDETERMINISTIC', error = $2, updated_at = now()
+                     WHERE id = $1",
+                )
+                .bind(id)
+                .bind(nd.to_string())
+                .execute(pool)
+                .await?;
+            } else {
+                sqlx::query(
+                    "UPDATE workflows SET status = 'ERROR', error = $2, updated_at = now() WHERE id = $1",
+                )
+                .bind(id)
+                .bind(e.to_string())
+                .execute(pool)
+                .await?;
+            }
         }
     }
     Ok(())
