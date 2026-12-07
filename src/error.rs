@@ -17,4 +17,12 @@ pub enum Error {
 
     #[error("replay reached the end of the journal at step {step_id}")]
     ReplayEnd { step_id: i32 },
+
+    #[error("step {step_id} '{name}' failed after {attempts} attempt(s): {message}")]
+    StepFailed {
+        step_id: i32,
+        name: String,
+        attempts: i32,
+        message: String,
+    },
 }

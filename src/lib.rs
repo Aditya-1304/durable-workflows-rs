@@ -5,6 +5,7 @@ pub mod error;
 pub mod executor;
 pub mod registry;
 pub mod replay;
+pub mod retry;
 
 pub async fn connect(url: &str) -> anyhow::Result<PgPool> {
     let pool = PgPoolOptions::new()

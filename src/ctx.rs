@@ -1,4 +1,5 @@
 use crate::error::Error;
+use crate::retry::{StepOptions, is_permanent};
 use serde::{Serialize, de::DeserializeOwned};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -28,30 +29,57 @@ impl WorkflowCtx {
     pub async fn step<T, F, Fut>(&mut self, name: &str, f: F) -> anyhow::Result<T>
     where
         T: Serialize + DeserializeOwned,
-        F: FnOnce() -> Fut,
+        F: FnMut() -> Fut,
         Fut: Future<Output = anyhow::Result<T>>,
     {
-        self.run_step(name, "step", f).await
+        self.run_step(name, "step", StepOptions::default(), f).await
     }
 
-    async fn run_step<T, F, Fut>(&mut self, name: &str, kind: &str, f: F) -> anyhow::Result<T>
+    pub async fn step_with_options<T, F, Fut>(
+        &mut self,
+        name: &str,
+        opts: StepOptions,
+        f: F,
+    ) -> anyhow::Result<T>
     where
         T: Serialize + DeserializeOwned,
-        F: FnOnce() -> Fut,
+        F: FnMut() -> Fut,
+        Fut: Future<Output = anyhow::Result<T>>,
+    {
+        self.run_step(name, "step", opts, f).await
+    }
+
+    async fn run_step<T, F, Fut>(
+        &mut self,
+        name: &str,
+        kind: &str,
+        opts: StepOptions,
+        mut f: F,
+    ) -> anyhow::Result<T>
+    where
+        T: Serialize + DeserializeOwned,
+        F: FnMut() -> Fut,
         Fut: Future<Output = anyhow::Result<T>>,
     {
         let step_id = self.next_step;
         self.next_step += 1;
 
-        let saved: Option<(String, String, serde_json::Value)> = sqlx::query_as(
-            "SELECT name, kind, output FROM steps WHERE workflow_id = $1 AND step_id = $2",
+        let saved: Option<(
+            String,
+            String,
+            Option<serde_json::Value>,
+            Option<String>,
+            i32,
+        )> = sqlx::query_as(
+            "SELECT name, kind, output, error, attempts
+                 FROM steps WHERE workflow_id = $1 AND step_id = $2",
         )
         .bind(self.workflow_id)
         .bind(step_id)
         .fetch_optional(&self.pool)
         .await?;
 
-        if let Some((saved_name, saved_kind, output)) = saved {
+        if let Some((saved_name, saved_kind, output, error, attempts)) = saved {
             if saved_name != name || saved_kind != kind {
                 return Err(Error::NonDeterminism {
                     workflow_id: self.workflow_id,
@@ -63,6 +91,16 @@ impl WorkflowCtx {
                 }
                 .into());
             }
+            if let Some(message) = error {
+                return Err(Error::StepFailed {
+                    step_id,
+                    name: name.to_string(),
+                    attempts,
+                    message,
+                }
+                .into());
+            }
+            let output = output.unwrap_or(serde_json::Value::Null);
             return Ok(serde_json::from_value(output)?);
         }
 
@@ -70,12 +108,59 @@ impl WorkflowCtx {
             return Err(Error::ReplayEnd { step_id }.into());
         }
 
-        let result = f().await?;
-        let output = serde_json::to_value(&result)?;
+        let mut attempt: i32 = 0;
+        let outcome = loop {
+            attempt += 1;
+            match f().await {
+                Ok(v) => break Ok(v),
+                Err(e) => {
+                    if is_permanent(&e) || attempt as u32 >= opts.max_attempts {
+                        break Err(e);
+                    }
+                    let delay = opts.backoff(attempt as u32);
+                    tracing::warn!(
+                        workflow_id = %self.workflow_id, step_id, step = name, attempt,
+                        ?delay, "step failed, retrying: {e:#}"
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        };
 
+        match outcome {
+            Ok(result) => {
+                let output = serde_json::to_value(&result)?;
+                self.save_step(step_id, name, kind, Some(output), None, attempt)
+                    .await?;
+                Ok(result)
+            }
+            Err(e) => {
+                let message = format!("{e:#}");
+                self.save_step(step_id, name, kind, None, Some(&message), attempt)
+                    .await?;
+                Err(Error::StepFailed {
+                    step_id,
+                    name: name.to_string(),
+                    attempts: attempt,
+                    message,
+                }
+                .into())
+            }
+        }
+    }
+
+    async fn save_step(
+        &self,
+        step_id: i32,
+        name: &str,
+        kind: &str,
+        output: Option<serde_json::Value>,
+        error: Option<&str>,
+        attempts: i32,
+    ) -> anyhow::Result<()> {
         sqlx::query(
-            "INSERT INTO steps (workflow_id, step_id, name, kind, output)
-             VALUES ($1, $2, $3, $4, $5)
+            "INSERT INTO steps (workflow_id, step_id, name, kind, output, error, attempts)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
              ON CONFLICT DO NOTHING",
         )
         .bind(self.workflow_id)
@@ -83,26 +168,34 @@ impl WorkflowCtx {
         .bind(name)
         .bind(kind)
         .bind(output)
+        .bind(error)
+        .bind(attempts)
         .execute(&self.pool)
         .await?;
-
-        Ok(result)
+        Ok(())
     }
 
     pub async fn now(&mut self) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
-        self.run_step("durable::now", "now", || async { Ok(chrono::Utc::now()) })
-            .await
-    }
-
-    pub async fn random_u64(&mut self) -> anyhow::Result<u64> {
-        self.run_step("durable::random", "random", || async {
-            Ok(rand::random::<u64>())
+        self.run_step("durable::now", "now", StepOptions::default(), || async {
+            Ok(chrono::Utc::now())
         })
         .await
     }
 
+    pub async fn random_u64(&mut self) -> anyhow::Result<u64> {
+        self.run_step(
+            "durable::random",
+            "random",
+            StepOptions::default(),
+            || async { Ok(rand::random::<u64>()) },
+        )
+        .await
+    }
+
     pub async fn uuid(&mut self) -> anyhow::Result<Uuid> {
-        self.run_step("durable::uuid", "uuid", || async { Ok(Uuid::new_v4()) })
-            .await
+        self.run_step("durable::uuid", "uuid", StepOptions::default(), || async {
+            Ok(Uuid::new_v4())
+        })
+        .await
     }
 }
