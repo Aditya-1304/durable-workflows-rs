@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use durable::replay::{self, ReplayOutcome};
 use durable::{ctx::WorkflowCtx, executor, registry::Registry};
 use serde::{Deserialize, Serialize};
 
@@ -49,6 +50,7 @@ async fn order_workflow(ctx: &mut WorkflowCtx, order: Order) -> anyhow::Result<R
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt::init();
     let url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://postgres:pg@localhost:5432/postgres".to_string());
     let pool = durable::connect(&url).await?;
@@ -68,7 +70,19 @@ async fn main() -> anyhow::Result<()> {
             executor::recover(&pool, &registry).await?;
             println!("recovery done");
         }
-        _ => eprintln!("usage: order <start|recover>"),
+        Some("replay") => {
+            let id: uuid::Uuid = std::env::args()
+                .nth(2)
+                .ok_or_else(|| anyhow::anyhow!("usage: order replay <workflow-id>"))?
+                .parse()?;
+            match replay::replay(&pool, &registry, id).await? {
+                ReplayOutcome::Completed => {
+                    println!("replay OK: whole workflow matches its journal")
+                }
+                ReplayOutcome::StoppedAt(n) => println!("replay OK up to step {n}"),
+            }
+        }
+        _ => eprintln!("usage: order <start|recover|replay <workflow-id>>"),
     }
     Ok(())
 }

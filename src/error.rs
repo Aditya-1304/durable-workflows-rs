@@ -14,4 +14,7 @@ pub enum Error {
         got: String,
         got_kind: String,
     },
+
+    #[error("replay reached the end of the journal at step {step_id}")]
+    ReplayEnd { step_id: i32 },
 }

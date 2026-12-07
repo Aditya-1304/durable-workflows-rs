@@ -7,6 +7,7 @@ pub struct WorkflowCtx {
     pool: PgPool,
     workflow_id: Uuid,
     next_step: i32,
+    replay_only: bool,
 }
 
 impl WorkflowCtx {
@@ -15,7 +16,13 @@ impl WorkflowCtx {
             pool,
             workflow_id,
             next_step: 0,
+            replay_only: false,
         }
+    }
+
+    pub fn replay_only(mut self) -> Self {
+        self.replay_only = true;
+        self
     }
 
     pub async fn step<T, F, Fut>(&mut self, name: &str, f: F) -> anyhow::Result<T>
@@ -57,6 +64,10 @@ impl WorkflowCtx {
                 .into());
             }
             return Ok(serde_json::from_value(output)?);
+        }
+
+        if self.replay_only {
+            return Err(Error::ReplayEnd { step_id }.into());
         }
 
         let result = f().await?;
