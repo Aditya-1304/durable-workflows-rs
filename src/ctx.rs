@@ -26,16 +26,40 @@ impl WorkflowCtx {
         self
     }
 
-    pub async fn step<T, F, Fut>(&mut self, name: &str, f: F) -> anyhow::Result<T>
+    pub async fn step<T, F, Fut>(&mut self, name: &str, mut f: F) -> anyhow::Result<T>
     where
         T: Serialize + DeserializeOwned,
         F: FnMut() -> Fut,
         Fut: Future<Output = anyhow::Result<T>>,
     {
-        self.run_step(name, "step", StepOptions::default(), f).await
+        self.run_step(name, "step", StepOptions::default(), move |_key| f())
+            .await
     }
 
     pub async fn step_with_options<T, F, Fut>(
+        &mut self,
+        name: &str,
+        opts: StepOptions,
+        mut f: F,
+    ) -> anyhow::Result<T>
+    where
+        T: Serialize + DeserializeOwned,
+        F: FnMut() -> Fut,
+        Fut: Future<Output = anyhow::Result<T>>,
+    {
+        self.run_step(name, "step", opts, move |_key| f()).await
+    }
+
+    pub async fn step_with_key<T, F, Fut>(&mut self, name: &str, f: F) -> anyhow::Result<T>
+    where
+        T: Serialize + DeserializeOwned,
+        F: FnMut(String) -> Fut,
+        Fut: Future<Output = anyhow::Result<T>>,
+    {
+        self.run_step(name, "step", StepOptions::default(), f).await
+    }
+
+    pub async fn step_with_key_options<T, F, Fut>(
         &mut self,
         name: &str,
         opts: StepOptions,
@@ -43,7 +67,7 @@ impl WorkflowCtx {
     ) -> anyhow::Result<T>
     where
         T: Serialize + DeserializeOwned,
-        F: FnMut() -> Fut,
+        F: FnMut(String) -> Fut,
         Fut: Future<Output = anyhow::Result<T>>,
     {
         self.run_step(name, "step", opts, f).await
@@ -58,11 +82,12 @@ impl WorkflowCtx {
     ) -> anyhow::Result<T>
     where
         T: Serialize + DeserializeOwned,
-        F: FnMut() -> Fut,
+        F: FnMut(String) -> Fut,
         Fut: Future<Output = anyhow::Result<T>>,
     {
         let step_id = self.next_step;
         self.next_step += 1;
+        let key = format!("{}:{}", self.workflow_id, step_id);
 
         let saved: Option<(
             String,
@@ -111,7 +136,7 @@ impl WorkflowCtx {
         let mut attempt: i32 = 0;
         let outcome = loop {
             attempt += 1;
-            match f().await {
+            match f(key.clone()).await {
                 Ok(v) => break Ok(v),
                 Err(e) => {
                     if is_permanent(&e) || attempt as u32 >= opts.max_attempts {
@@ -176,7 +201,7 @@ impl WorkflowCtx {
     }
 
     pub async fn now(&mut self) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
-        self.run_step("durable::now", "now", StepOptions::default(), || async {
+        self.run_step("durable::now", "now", StepOptions::default(), |_key| async {
             Ok(chrono::Utc::now())
         })
         .await
@@ -187,13 +212,13 @@ impl WorkflowCtx {
             "durable::random",
             "random",
             StepOptions::default(),
-            || async { Ok(rand::random::<u64>()) },
+            |_key| async { Ok(rand::random::<u64>()) },
         )
         .await
     }
 
     pub async fn uuid(&mut self) -> anyhow::Result<Uuid> {
-        self.run_step("durable::uuid", "uuid", StepOptions::default(), || async {
+        self.run_step("durable::uuid", "uuid", StepOptions::default(), |_key| async {
             Ok(Uuid::new_v4())
         })
         .await

@@ -31,10 +31,14 @@ async fn order_workflow(ctx: &mut WorkflowCtx, order: Order) -> anyhow::Result<R
         .await?;
 
     let payment = ctx
-        .step("charge_card", || async {
-            println!(">>> EXECUTING charge_card");
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            Ok(format!("pay-{}-{}", order.id, order.amount_cents))
+        .step_with_key("charge_card", |key| {
+            let order_id = order.id.clone();
+            let amount_cents = order.amount_cents;
+            async move {
+                println!(">>> EXECUTING charge_card with key {key}");
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                Ok(format!("pay-{order_id}-{amount_cents}"))
+            }
         })
         .await?;
 
