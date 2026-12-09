@@ -1,4 +1,7 @@
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
+
+use durable::retry::StepOptions;
 
 use durable::replay::{self, ReplayOutcome};
 use durable::{ctx::WorkflowCtx, executor, registry::Registry};
@@ -41,6 +44,19 @@ async fn order_workflow(ctx: &mut WorkflowCtx, order: Order) -> anyhow::Result<R
         Ok(())
     })
     .await?;
+
+    static CALLS: AtomicU32 = AtomicU32::new(0);
+    let tries = ctx
+        .step_with_options("flaky_call", StepOptions::retries(5), || async {
+            let n = CALLS.fetch_add(1, Ordering::SeqCst) + 1;
+            println!(">>> flaky_call attempt {n}");
+            if n < 3 {
+                anyhow::bail!("simulated 503");
+            }
+            Ok(n)
+        })
+        .await?;
+    println!(">>> flaky_call succeeded on attempt {tries}");
 
     Ok(Receipt {
         reservation,
