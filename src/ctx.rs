@@ -1,7 +1,8 @@
 use crate::error::Error;
+use crate::registry::BoxFut;
 use crate::retry::{StepOptions, is_permanent};
 use serde::{Serialize, de::DeserializeOwned};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 pub struct WorkflowCtx {
@@ -34,6 +35,65 @@ impl WorkflowCtx {
     {
         self.run_step(name, "step", StepOptions::default(), move |_key| f())
             .await
+    }
+
+    pub async fn tx_step<T, F>(&mut self, name: &str, f: F) -> anyhow::Result<T>
+    where
+        T: Serialize + DeserializeOwned,
+        F: for<'c> FnOnce(&'c mut PgConnection) -> BoxFut<'c, anyhow::Result<T>>,
+    {
+        let kind = "tx";
+        let step_id = self.next_step;
+        self.next_step += 1;
+
+        if let Some(v) = self.saved_result(step_id, name, kind).await? {
+            return Ok(v);
+        }
+        if self.replay_only {
+            return Err(Error::ReplayEnd { step_id }.into());
+        }
+
+        let mut tx = self.pool.begin().await?;
+
+        match f(&mut *tx).await {
+            Ok(value) => {
+                // The checkpoint goes through the SAME transaction as the user's SQL.
+                sqlx::query(
+                    "INSERT INTO steps (workflow_id, step_id, name, kind, output, attempts)
+                     VALUES ($1, $2, $3, $4, $5, 1)
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(self.workflow_id)
+                .bind(step_id)
+                .bind(name)
+                .bind(kind)
+                .bind(serde_json::to_value(&value)?)
+                .execute(&mut *tx)
+                .await?;
+
+                // Crash switch: user SQL + checkpoint both written, nothing committed yet.
+                if std::env::var("CRASH_AFTER").is_ok_and(|v| v == name) {
+                    eprintln!(">>> CRASH_AFTER={name}: aborting before COMMIT");
+                    std::process::abort();
+                }
+
+                tx.commit().await?;
+                Ok(value)
+            }
+            Err(e) => {
+                tx.rollback().await?; // the user's partial SQL disappears
+                let message = format!("{e:#}");
+                self.save_step(step_id, name, kind, None, Some(&message), 1)
+                    .await?;
+                Err(Error::StepFailed {
+                    step_id,
+                    name: name.to_string(),
+                    attempts: 1,
+                    message,
+                }
+                .into())
+            }
+        }
     }
 
     pub async fn step_with_options<T, F, Fut>(
@@ -89,46 +149,9 @@ impl WorkflowCtx {
         self.next_step += 1;
         let key = format!("{}:{}", self.workflow_id, step_id);
 
-        let saved: Option<(
-            String,
-            String,
-            Option<serde_json::Value>,
-            Option<String>,
-            i32,
-        )> = sqlx::query_as(
-            "SELECT name, kind, output, error, attempts
-                 FROM steps WHERE workflow_id = $1 AND step_id = $2",
-        )
-        .bind(self.workflow_id)
-        .bind(step_id)
-        .fetch_optional(&self.pool)
-        .await?;
-
-        if let Some((saved_name, saved_kind, output, error, attempts)) = saved {
-            if saved_name != name || saved_kind != kind {
-                return Err(Error::NonDeterminism {
-                    workflow_id: self.workflow_id,
-                    step_id,
-                    expected: saved_name,
-                    expected_kind: saved_kind,
-                    got: name.to_string(),
-                    got_kind: kind.to_string(),
-                }
-                .into());
-            }
-            if let Some(message) = error {
-                return Err(Error::StepFailed {
-                    step_id,
-                    name: name.to_string(),
-                    attempts,
-                    message,
-                }
-                .into());
-            }
-            let output = output.unwrap_or(serde_json::Value::Null);
-            return Ok(serde_json::from_value(output)?);
+        if let Some(v) = self.saved_result(step_id, name, kind).await? {
+            return Ok(v);
         }
-
         if self.replay_only {
             return Err(Error::ReplayEnd { step_id }.into());
         }
@@ -208,9 +231,12 @@ impl WorkflowCtx {
     }
 
     pub async fn now(&mut self) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
-        self.run_step("durable::now", "now", StepOptions::default(), |_key| async {
-            Ok(chrono::Utc::now())
-        })
+        self.run_step(
+            "durable::now",
+            "now",
+            StepOptions::default(),
+            |_key| async { Ok(chrono::Utc::now()) },
+        )
         .await
     }
 
@@ -225,9 +251,60 @@ impl WorkflowCtx {
     }
 
     pub async fn uuid(&mut self) -> anyhow::Result<Uuid> {
-        self.run_step("durable::uuid", "uuid", StepOptions::default(), |_key| async {
-            Ok(Uuid::new_v4())
-        })
+        self.run_step(
+            "durable::uuid",
+            "uuid",
+            StepOptions::default(),
+            |_key| async { Ok(Uuid::new_v4()) },
+        )
         .await
+    }
+
+    async fn saved_result<T: DeserializeOwned>(
+        &self,
+        step_id: i32,
+        name: &str,
+        kind: &str,
+    ) -> anyhow::Result<Option<T>> {
+        let saved: Option<(
+            String,
+            String,
+            Option<serde_json::Value>,
+            Option<String>,
+            i32,
+        )> = sqlx::query_as(
+            "SELECT name, kind, output, error, attempts
+                 FROM steps WHERE workflow_id = $1 AND step_id = $2",
+        )
+        .bind(self.workflow_id)
+        .bind(step_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        if let Some((saved_name, saved_kind, output, error, attempts)) = saved {
+            if saved_name != name || saved_kind != kind {
+                return Err(Error::NonDeterminism {
+                    workflow_id: self.workflow_id,
+                    step_id,
+                    expected: saved_name,
+                    expected_kind: saved_kind,
+                    got: name.to_string(),
+                    got_kind: kind.to_string(),
+                }
+                .into());
+            }
+            if let Some(message) = error {
+                return Err(Error::StepFailed {
+                    step_id,
+                    name: name.to_string(),
+                    attempts,
+                    message,
+                }
+                .into());
+            }
+            let output = output.unwrap_or(serde_json::Value::Null);
+            return Ok(Some(serde_json::from_value(output)?));
+        }
+        Ok(None)
     }
 }
