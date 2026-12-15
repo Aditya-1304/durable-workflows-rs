@@ -1,4 +1,3 @@
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use durable::retry::StepOptions;
@@ -22,50 +21,72 @@ struct Receipt {
 async fn order_workflow(ctx: &mut WorkflowCtx, order: Order) -> anyhow::Result<Receipt> {
     let placed_at = ctx.now().await?;
     println!(">>> placed_at = {placed_at}");
+
     let reservation = ctx
         .step("reserve_inventory", || async {
             println!(">>> EXECUTING reserve_inventory");
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
             Ok(format!("hold-{}", order.id))
         })
         .await?;
 
+    // NO_KEYS=1 turns the Idempotency-Key header off, for the before/after demo.
+    let use_keys = std::env::var("NO_KEYS").is_err();
+    let client = reqwest::Client::new();
+
     let payment = ctx
-        .step_with_key("charge_card", |key| {
+        .step_with_key_options("charge_card", StepOptions::retries(5), |key| {
+            let client = client.clone();
             let order_id = order.id.clone();
             let amount_cents = order.amount_cents;
             async move {
-                println!(">>> EXECUTING charge_card with key {key}");
-                tokio::time::sleep(Duration::from_secs(3)).await;
-                Ok(format!("pay-{order_id}-{amount_cents}"))
+                println!(">>> EXECUTING charge_card (key {key})");
+                charge(&client, use_keys.then_some(key), &order_id, amount_cents).await
             }
         })
         .await?;
 
     ctx.step("send_email", || async {
         println!(">>> EXECUTING send_email");
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
         Ok(())
     })
     .await?;
-
-    static CALLS: AtomicU32 = AtomicU32::new(0);
-    let tries = ctx
-        .step_with_options("flaky_call", StepOptions::retries(5), || async {
-            let n = CALLS.fetch_add(1, Ordering::SeqCst) + 1;
-            println!(">>> flaky_call attempt {n}");
-            if n < 3 {
-                anyhow::bail!("simulated 503");
-            }
-            Ok(n)
-        })
-        .await?;
-    println!(">>> flaky_call succeeded on attempt {tries}");
 
     Ok(Receipt {
         reservation,
         payment,
     })
+}
+
+/// Call the fake payment service and classify the outcome:
+///   2xx           -> success
+///   4xx (not 409) -> permanent: retrying the same request can't help
+///   409, 5xx, I/O -> transient: worth retrying
+async fn charge(
+    client: &reqwest::Client,
+    key: Option<String>,
+    order_id: &str,
+    amount_cents: i64,
+) -> anyhow::Result<String> {
+    let mut req = client
+        .post("http://127.0.0.1:4000/charge")
+        .json(&serde_json::json!({ "order_id": order_id, "amount_cents": amount_cents }));
+    if let Some(key) = key {
+        req = req.header("Idempotency-Key", key);
+    }
+
+    let resp = req.send().await?; // network errors are transient (plain anyhow error)
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().await?;
+
+    if status.is_success() {
+        Ok(body["charge_id"].as_str().unwrap_or_default().to_string())
+    } else if status.is_client_error() && status != reqwest::StatusCode::CONFLICT {
+        Err(durable::retry::permanent(format!("payment rejected ({status}): {body}")))
+    } else {
+        anyhow::bail!("payment service said {status}: {body}")
+    }
 }
 
 #[tokio::main]

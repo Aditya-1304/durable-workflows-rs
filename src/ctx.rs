@@ -152,6 +152,13 @@ impl WorkflowCtx {
             }
         };
 
+        // Demo/test crash switch (Day 8 replaces this with proper failpoints):
+        // die right after the step's closure returned, before the checkpoint.
+        if std::env::var("CRASH_AFTER").is_ok_and(|v| v == name) {
+            eprintln!(">>> CRASH_AFTER={name}: aborting before the checkpoint is saved");
+            std::process::abort();
+        }
+
         match outcome {
             Ok(result) => {
                 let output = serde_json::to_value(&result)?;
