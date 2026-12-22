@@ -1,7 +1,11 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use sqlx::PgPool;
-use tokio::sync::Semaphore;
+use tokio::{sync::Semaphore, task::JoinSet};
 use uuid::Uuid;
 
 use crate::{executor, queue, registry::Registry};
@@ -15,6 +19,9 @@ pub struct WorkerConfig {
     pub queue: String,
     pub concurrency: usize,
     pub lease: Duration,
+    pub heartbeat: Duration,
+    pub reap_every: Duration,
+    pub shutdown_timeout: Duration,
 }
 
 impl WorkerConfig {
@@ -24,7 +31,33 @@ impl WorkerConfig {
             queue: queue.into(),
             concurrency: 10,
             lease: Duration::from_secs(30),
+            heartbeat: Duration::from_secs(10),
+            reap_every: Duration::from_secs(15),
+            shutdown_timeout: Duration::from_secs(30),
         }
+    }
+}
+
+type Running = Arc<Mutex<HashSet<(Uuid, i64)>>>;
+
+struct Tracked {
+    running: Running,
+    key: (Uuid, i64),
+}
+
+impl Tracked {
+    fn new(running: &Running, key: (Uuid, i64)) -> Self {
+        running.lock().unwrap().insert(key);
+        Self {
+            running: running.clone(),
+            key,
+        }
+    }
+}
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        self.running.lock().unwrap().remove(&self.key);
     }
 }
 
@@ -32,12 +65,36 @@ pub async fn run(
     pool: PgPool,
     registry: Arc<Registry>,
     config: WorkerConfig,
+    shutdown: impl Future<Output = ()>,
 ) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        config.heartbeat < config.lease,
+        "heartbeat must be shorter than the lease"
+    );
+
     let slots = Arc::new(Semaphore::new(config.concurrency));
+    let running: Running = Arc::default();
+    let mut tasks = JoinSet::new();
     let mut idle = MIN_IDLE;
 
+    let mut background = JoinSet::new();
+    background.spawn(heartbeat_loop(
+        pool.clone(),
+        config.clone(),
+        running.clone(),
+    ));
+    background.spawn(reaper_loop(pool.clone(), config.reap_every));
+
+    tokio::pin!(shutdown);
+
     loop {
-        drop(slots.acquire().await?);
+        while tasks.try_join_next().is_some() {}
+
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => break,
+            permit = slots.acquire() => drop(permit?),
+        }
         let free = slots.available_permits() as i64;
 
         let claimed = queue::claim(
@@ -54,7 +111,11 @@ pub async fn run(
         });
 
         if claimed.is_empty() {
-            tokio::time::sleep(rand::random_range(idle / 2..=idle)).await;
+            tokio::select! {
+                biased;
+                _ = &mut shutdown => break,
+                _ = tokio::time::sleep(rand::random_range(idle / 2..=idle)) => {}
+            }
             idle = (idle * 2).min(MAX_IDLE);
             continue;
         }
@@ -62,11 +123,13 @@ pub async fn run(
 
         for work in claimed {
             let permit = slots.clone().acquire_owned().await?;
+            let tracked = Tracked::new(&running, (work.id, work.epoch));
             let pool = pool.clone();
             let registry = registry.clone();
 
-            tokio::spawn(async move {
+            tasks.spawn(async move {
                 let _permit = permit;
+                let _tracked = tracked;
 
                 let result = executor::run_workflow(
                     &pool, &registry, work.id, &work.name, work.input, work.epoch,
@@ -80,6 +143,46 @@ pub async fn run(
                     }
                 }
             });
+        }
+    }
+
+    tracing::info!(running = tasks.len(), "shutting down");
+    let drain = async { while tasks.join_next().await.is_some() {} };
+    if tokio::time::timeout(config.shutdown_timeout, drain)
+        .await
+        .is_err()
+    {
+        tasks.shutdown().await;
+    }
+    background.shutdown().await;
+
+    let released = queue::release_owned(&pool, &config.executor_id).await?;
+    tracing::info!(released, "shutdown complete");
+    Ok(())
+}
+
+async fn heartbeat_loop(pool: PgPool, config: WorkerConfig, running: Running) {
+    let mut tick = tokio::time::interval(config.heartbeat);
+    loop {
+        tick.tick().await;
+        let ids: Vec<Uuid> = running.lock().unwrap().iter().map(|(id, _)| *id).collect();
+        if ids.is_empty() {
+            continue;
+        }
+        if let Err(e) = queue::heartbeat(&pool, &config.executor_id, &ids, config.lease).await {
+            tracing::warn!("heartbeat failed: {e:#}");
+        }
+    }
+}
+
+async fn reaper_loop(pool: PgPool, every: Duration) {
+    let mut tick = tokio::time::interval(every);
+    loop {
+        tick.tick().await;
+        match queue::reap(&pool).await {
+            Ok(0) => {}
+            Ok(count) => tracing::warn!(count, "reaped expired leases"),
+            Err(e) => tracing::warn!("reaper failed: {e:#}"),
         }
     }
 }

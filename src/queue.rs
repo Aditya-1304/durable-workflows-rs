@@ -93,3 +93,45 @@ pub async fn release(pool: &PgPool, id: Uuid, epoch: i64) -> anyhow::Result<()> 
     .await?;
     Ok(())
 }
+
+pub async fn heartbeat(
+    pool: &PgPool,
+    executor_id: &str,
+    ids: &[Uuid],
+    lease: Duration,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE workflows
+         SET lease_expires_at = now() + make_interval(secs => $3)
+         WHERE id = ANY($1) AND executor_id = $2 AND status = 'RUNNING'",
+    )
+    .bind(ids)
+    .bind(executor_id)
+    .bind(lease.as_secs_f64())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn reap(pool: &PgPool) -> anyhow::Result<u64> {
+    let result = sqlx::query(
+        "UPDATE workflows
+         SET status = 'ENQUEUED', executor_id = NULL, lease_expires_at = NULL, updated_at = now()
+         WHERE status = 'RUNNING' AND lease_expires_at < now()",
+    )
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+pub async fn release_owned(pool: &PgPool, executor_id: &str) -> anyhow::Result<u64> {
+    let result = sqlx::query(
+        "UPDATE workflows
+         SET status = 'ENQUEUED', executor_id = NULL, lease_expires_at = NULL, updated_at = now()
+         WHERE status = 'RUNNING' AND executor_id = $1",
+    )
+    .bind(executor_id)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}

@@ -51,7 +51,12 @@ async fn two_workers_drain_a_queue() -> anyhow::Result<()> {
         .map(|_| {
             let mut config = WorkerConfig::new(name.clone());
             config.concurrency = 4;
-            tokio::spawn(worker::run(pool.clone(), registry.clone(), config))
+            tokio::spawn(worker::run(
+                pool.clone(),
+                registry.clone(),
+                config,
+                std::future::pending(),
+            ))
         })
         .collect();
 

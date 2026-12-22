@@ -1,5 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
+use tokio::signal::unix::{SignalKind, signal};
+
 use durable::{
     ctx::WorkflowCtx,
     queue,
@@ -40,7 +42,14 @@ async fn main() -> anyhow::Result<()> {
         Some("work") => {
             let config = WorkerConfig::new("demo");
             println!("worker {} polling", config.executor_id);
-            worker::run(pool, Arc::new(registry), config).await?;
+            let mut terminate = signal(SignalKind::terminate())?;
+            let shutdown = async move {
+                tokio::select! {
+                    _ = terminate.recv() => {}
+                    _ = tokio::signal::ctrl_c() => {}
+                }
+            };
+            worker::run(pool, Arc::new(registry), config, shutdown).await?;
         }
         _ => eprintln!("usage: worker <enqueue [count]|work>"),
     }
