@@ -20,7 +20,7 @@ pub async fn replay(pool: &PgPool, registry: &Registry, id: Uuid) -> anyhow::Res
         .get(&name)
         .ok_or_else(|| anyhow::anyhow!("no workflow registered with name '{name}'"))?;
 
-    let mut ctx = WorkflowCtx::new(pool.clone(), id).replay_only();
+    let mut ctx = WorkflowCtx::new(pool.clone(), id, 0).replay_only();
 
     match func(&mut ctx, input).await {
         Ok(_) => Ok(ReplayOutcome::Completed),

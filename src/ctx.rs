@@ -8,15 +8,17 @@ use uuid::Uuid;
 pub struct WorkflowCtx {
     pool: PgPool,
     workflow_id: Uuid,
+    epoch: i64,
     next_step: i32,
     replay_only: bool,
 }
 
 impl WorkflowCtx {
-    pub fn new(pool: PgPool, workflow_id: Uuid) -> Self {
+    pub fn new(pool: PgPool, workflow_id: Uuid, epoch: i64) -> Self {
         Self {
             pool,
             workflow_id,
+            epoch,
             next_step: 0,
             replay_only: false,
         }
@@ -57,10 +59,11 @@ impl WorkflowCtx {
 
         match f(&mut *tx).await {
             Ok(value) => {
+                self.fence(&mut tx).await?;
+
                 sqlx::query(
                     "INSERT INTO steps (workflow_id, step_id, name, kind, output, attempts)
-                     VALUES ($1, $2, $3, $4, $5, 1)
-                     ON CONFLICT DO NOTHING",
+                     VALUES ($1, $2, $3, $4, $5, 1)",
                 )
                 .bind(self.workflow_id)
                 .bind(step_id)
@@ -209,6 +212,9 @@ impl WorkflowCtx {
         error: Option<&str>,
         attempts: i32,
     ) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        self.fence(&mut tx).await?;
+
         sqlx::query(
             "INSERT INTO steps (workflow_id, step_id, name, kind, output, error, attempts)
              VALUES ($1, $2, $3, $4, $5, $6, $7)
@@ -221,8 +227,30 @@ impl WorkflowCtx {
         .bind(output)
         .bind(error)
         .bind(attempts)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn fence(&self, conn: &mut PgConnection) -> anyhow::Result<()> {
+        let result = sqlx::query(
+            "UPDATE workflows SET updated_at = now()
+             WHERE id = $1 AND epoch = $2 AND status = 'RUNNING'",
+        )
+        .bind(self.workflow_id)
+        .bind(self.epoch)
+        .execute(conn)
+        .await?;
+
+        if result.rows_affected() == 0 {
+            return Err(Error::Fenced {
+                workflow_id: self.workflow_id,
+                epoch: self.epoch,
+            }
+            .into());
+        }
         Ok(())
     }
 

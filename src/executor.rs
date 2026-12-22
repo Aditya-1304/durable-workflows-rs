@@ -20,7 +20,7 @@ pub async fn start_workflow(
         .execute(pool)
         .await?;
 
-    run_workflow(pool, registry, id, name, input).await?;
+    run_workflow(pool, registry, id, name, input, 0).await?;
     Ok(id)
 }
 
@@ -30,58 +30,59 @@ pub async fn run_workflow(
     id: Uuid,
     name: &str,
     input: Value,
+    epoch: i64,
 ) -> anyhow::Result<()> {
     let func = registry
         .get(name)
         .ok_or_else(|| anyhow::anyhow!("no workflow registered with name '{name}'"))?;
 
-    let mut ctx = WorkflowCtx::new(pool.clone(), id);
+    let mut ctx = WorkflowCtx::new(pool.clone(), id, epoch);
 
-    match func(&mut ctx, input).await {
-        Ok(output) => {
-            sqlx::query(
-                "UPDATE workflows SET status = 'SUCCESS', output = $2, updated_at = now() WHERE id = $1",
-            )
-            .bind(id)
-            .bind(output)
-            .execute(pool)
-            .await?;
-        }
-        Err(e) => {
-            if let Some(nd @ Error::NonDeterminism { .. }) = e.downcast_ref::<Error>() {
-                tracing::error!(workflow_id = %id, "NON-DETERMINISM DETECTED, stopping workflow: {nd}");
-                sqlx::query(
-                    "UPDATE workflows SET status = 'NONDETERMINISTIC', error = $2, updated_at = now()
-                     WHERE id = $1",
-                )
-                .bind(id)
-                .bind(nd.to_string())
-                .execute(pool)
-                .await?;
-            } else {
-                sqlx::query(
-                    "UPDATE workflows SET status = 'ERROR', error = $2, updated_at = now() WHERE id = $1",
-                )
-                .bind(id)
-                .bind(e.to_string())
-                .execute(pool)
-                .await?;
+    let (status, output, error) = match func(&mut ctx, input).await {
+        Ok(output) => ("SUCCESS", Some(output), None),
+        Err(e) => match e.downcast_ref::<Error>() {
+            // Someone else owns it now: write nothing.
+            Some(fenced @ Error::Fenced { .. }) => {
+                tracing::warn!(workflow_id = %id, "{fenced}");
+                return Ok(());
             }
-        }
+            Some(nd @ Error::NonDeterminism { .. }) => {
+                tracing::error!(workflow_id = %id, "NON-DETERMINISM DETECTED, stopping workflow: {nd}");
+                ("NONDETERMINISTIC", None, Some(nd.to_string()))
+            }
+            _ => ("ERROR", None, Some(e.to_string())),
+        },
+    };
+
+    let result = sqlx::query(
+        "UPDATE workflows SET status = $3, output = $4, error = $5, updated_at = now()
+         WHERE id = $1 AND epoch = $2 AND status = 'RUNNING'",
+    )
+    .bind(id)
+    .bind(epoch)
+    .bind(status)
+    .bind(output)
+    .bind(error)
+    .execute(pool)
+    .await?;
+
+    if result.rows_affected() == 0 {
+        tracing::warn!(workflow_id = %id, epoch, "fenced: final status discarded");
     }
     Ok(())
 }
 
 pub async fn recover(pool: &PgPool, registry: &Registry) -> anyhow::Result<()> {
-    let rows: Vec<(Uuid, String, Value)> = sqlx::query_as(
-        "SELECT id, name, input FROM workflows WHERE status = 'RUNNING' ORDER BY created_at",
+    let rows: Vec<(Uuid, String, Value, i64)> = sqlx::query_as(
+        "SELECT id, name, input, epoch FROM workflows
+         WHERE status = 'RUNNING' AND executor_id IS NULL ORDER BY created_at",
     )
     .fetch_all(pool)
     .await?;
 
-    for (id, name, input) in rows {
+    for (id, name, input, epoch) in rows {
         tracing::info!(%id, %name, "recovering workflow");
-        run_workflow(pool, registry, id, &name, input).await?;
+        run_workflow(pool, registry, id, &name, input, epoch).await?;
     }
     Ok(())
 }

@@ -83,7 +83,9 @@ async fn charge(
     if status.is_success() {
         Ok(body["charge_id"].as_str().unwrap_or_default().to_string())
     } else if status.is_client_error() && status != reqwest::StatusCode::CONFLICT {
-        Err(durable::retry::permanent(format!("payment rejected ({status}): {body}")))
+        Err(durable::retry::permanent(format!(
+            "payment rejected ({status}): {body}"
+        )))
     } else {
         anyhow::bail!("payment service said {status}: {body}")
     }

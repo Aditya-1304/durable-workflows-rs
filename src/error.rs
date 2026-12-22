@@ -15,6 +15,9 @@ pub enum Error {
         got_kind: String,
     },
 
+    #[error("fenced: workflow {workflow_id} is no longer owned at epoch {epoch}")]
+    Fenced { workflow_id: Uuid, epoch: i64 },
+
     #[error("replay reached the end of the journal at step {step_id}")]
     ReplayEnd { step_id: i32 },
 
