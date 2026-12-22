@@ -57,7 +57,6 @@ impl WorkflowCtx {
 
         match f(&mut *tx).await {
             Ok(value) => {
-                // The checkpoint goes through the SAME transaction as the user's SQL.
                 sqlx::query(
                     "INSERT INTO steps (workflow_id, step_id, name, kind, output, attempts)
                      VALUES ($1, $2, $3, $4, $5, 1)
@@ -71,7 +70,6 @@ impl WorkflowCtx {
                 .execute(&mut *tx)
                 .await?;
 
-                // Crash switch: user SQL + checkpoint both written, nothing committed yet.
                 if std::env::var("CRASH_AFTER").is_ok_and(|v| v == name) {
                     eprintln!(">>> CRASH_AFTER={name}: aborting before COMMIT");
                     std::process::abort();
@@ -81,7 +79,7 @@ impl WorkflowCtx {
                 Ok(value)
             }
             Err(e) => {
-                tx.rollback().await?; // the user's partial SQL disappears
+                tx.rollback().await?;
                 let message = format!("{e:#}");
                 self.save_step(step_id, name, kind, None, Some(&message), 1)
                     .await?;
@@ -175,8 +173,6 @@ impl WorkflowCtx {
             }
         };
 
-        // Demo/test crash switch (Day 8 replaces this with proper failpoints):
-        // die right after the step's closure returned, before the checkpoint.
         if std::env::var("CRASH_AFTER").is_ok_and(|v| v == name) {
             eprintln!(">>> CRASH_AFTER={name}: aborting before the checkpoint is saved");
             std::process::abort();
