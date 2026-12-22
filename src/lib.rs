@@ -3,6 +3,7 @@ use sqlx::{PgPool, postgres::PgPoolOptions};
 pub mod ctx;
 pub mod error;
 pub mod executor;
+pub mod queue;
 pub mod registry;
 pub mod replay;
 pub mod retry;
