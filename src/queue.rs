@@ -79,3 +79,17 @@ pub async fn claim(
 
     Ok(claimed)
 }
+
+pub async fn release(pool: &PgPool, id: Uuid, epoch: i64) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE workflows
+         SET status = 'ENQUEUED', executor_id = NULL, lease_expires_at = NULL,
+             not_before = now() + interval '5 seconds', updated_at = now()
+         WHERE id = $1 AND epoch = $2 AND status = 'RUNNING'",
+    )
+    .bind(id)
+    .bind(epoch)
+    .execute(pool)
+    .await?;
+    Ok(())
+}

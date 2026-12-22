@@ -1,0 +1,48 @@
+use std::{sync::Arc, time::Duration};
+
+use durable::{
+    ctx::WorkflowCtx,
+    queue,
+    registry::Registry,
+    worker::{self, WorkerConfig},
+};
+
+async fn three_steps(ctx: &mut WorkflowCtx, n: u32) -> anyhow::Result<u32> {
+    for name in ["one", "two", "three"] {
+        ctx.step(name, || async {
+            let ms = rand::random_range(50..=500);
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(n)
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt::init();
+    let url = std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://postgres:pg@localhost:5432/postgres".to_string());
+    let pool = durable::connect(&url).await?;
+
+    let mut registry = Registry::new();
+    registry.register("three_steps", |ctx, n: u32| Box::pin(three_steps(ctx, n)));
+
+    match std::env::args().nth(1).as_deref() {
+        Some("enqueue") => {
+            let count: u32 = std::env::args().nth(2).unwrap_or("10".into()).parse()?;
+            for n in 0..count {
+                queue::enqueue(&pool, "demo", "three_steps", n.into(), Default::default()).await?;
+            }
+            println!("enqueued {count} workflows");
+        }
+        Some("work") => {
+            let config = WorkerConfig::new("demo");
+            println!("worker {} polling", config.executor_id);
+            worker::run(pool, Arc::new(registry), config).await?;
+        }
+        _ => eprintln!("usage: worker <enqueue [count]|work>"),
+    }
+    Ok(())
+}

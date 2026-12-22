@@ -40,8 +40,9 @@ pub async fn run_workflow(
 
     let (status, output, error) = match func(&mut ctx, input).await {
         Ok(output) => ("SUCCESS", Some(output), None),
+
+        Err(e) if e.downcast_ref::<sqlx::Error>().is_some() => return Err(e),
         Err(e) => match e.downcast_ref::<Error>() {
-            // Someone else owns it now: write nothing.
             Some(fenced @ Error::Fenced { .. }) => {
                 tracing::warn!(workflow_id = %id, "{fenced}");
                 return Ok(());
