@@ -12,7 +12,10 @@ use durable::{
 async fn three_steps(ctx: &mut WorkflowCtx, n: u32) -> anyhow::Result<u32> {
     for name in ["one", "two", "three"] {
         ctx.step(name, || async {
-            let ms = rand::random_range(50..=500);
+            let ms = std::env::var("STEP_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or_else(|| rand::random_range(50..=500));
             tokio::time::sleep(Duration::from_millis(ms)).await;
             Ok(())
         })
