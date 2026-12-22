@@ -7,6 +7,7 @@ pub mod queue;
 pub mod registry;
 pub mod replay;
 pub mod retry;
+pub mod signal;
 pub mod worker;
 
 pub async fn connect(url: &str) -> anyhow::Result<PgPool> {

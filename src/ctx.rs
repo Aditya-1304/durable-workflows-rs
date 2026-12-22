@@ -334,6 +334,20 @@ impl WorkflowCtx {
             return Ok(());
         }
 
+        let mut conn = self.pool.acquire().await?;
+        self.suspend(&mut conn, wake_at, reason).await?;
+        Err(Error::Suspended {
+            workflow_id: self.workflow_id,
+        }
+        .into())
+    }
+
+    async fn suspend(
+        &self,
+        conn: &mut PgConnection,
+        wake_at: DateTime<Utc>,
+        reason: &str,
+    ) -> anyhow::Result<()> {
         let result = sqlx::query(
             "UPDATE workflows
              SET status = 'ENQUEUED', executor_id = NULL, lease_expires_at = NULL,
@@ -344,7 +358,7 @@ impl WorkflowCtx {
         .bind(self.epoch)
         .bind(wake_at)
         .bind(reason)
-        .execute(&self.pool)
+        .execute(conn)
         .await?;
 
         if result.rows_affected() == 0 {
@@ -354,10 +368,156 @@ impl WorkflowCtx {
             }
             .into());
         }
-        Err(Error::Suspended {
-            workflow_id: self.workflow_id,
+        Ok(())
+    }
+
+    pub async fn recv<T: DeserializeOwned>(
+        &mut self,
+        topic: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<Option<T>> {
+        let name = format!("durable::recv:{topic}");
+        let deadline_id = self.next_step;
+        let recv_id = deadline_id + 1;
+        self.next_step += 2;
+
+        let saved: Option<DateTime<Utc>> = self
+            .saved_result(deadline_id, &name, "recv_deadline")
+            .await?;
+        let deadline = match saved {
+            Some(deadline) => deadline,
+            None => {
+                if self.replay_only {
+                    return Err(Error::ReplayEnd {
+                        step_id: deadline_id,
+                    }
+                    .into());
+                }
+                let deadline: DateTime<Utc> =
+                    sqlx::query_scalar("SELECT now() + make_interval(secs => $1)")
+                        .bind(timeout.as_secs_f64())
+                        .fetch_one(&self.pool)
+                        .await?;
+                let output = serde_json::to_value(deadline)?;
+                self.save_step(deadline_id, &name, "recv_deadline", Some(output), None, 1)
+                    .await?;
+                deadline
+            }
+        };
+
+        if let Some(value) = self.saved_result(recv_id, &name, "recv").await? {
+            return Ok(value);
         }
-        .into())
+        if self.replay_only {
+            return Err(Error::ReplayEnd { step_id: recv_id }.into());
+        }
+
+        let mut tx = self.pool.begin().await?;
+        self.fence(&mut tx).await?;
+
+        let message: Option<(i64, serde_json::Value)> = sqlx::query_as(
+            "SELECT id, payload FROM notifications
+             WHERE workflow_id = $1 AND topic = $2 AND consumed_by_step IS NULL
+             ORDER BY id
+             LIMIT 1
+             FOR UPDATE",
+        )
+        .bind(self.workflow_id)
+        .bind(topic)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let (output, value) = match message {
+            Some((message_id, payload)) => {
+                let value: T = serde_json::from_value(payload.clone())?;
+                sqlx::query("UPDATE notifications SET consumed_by_step = $2 WHERE id = $1")
+                    .bind(message_id)
+                    .bind(recv_id)
+                    .execute(&mut *tx)
+                    .await?;
+                (payload, Some(value))
+            }
+            None => {
+                let expired: bool = sqlx::query_scalar("SELECT now() >= $1")
+                    .bind(deadline)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                if !expired {
+                    self.suspend(&mut tx, deadline, &format!("recv:{topic}"))
+                        .await?;
+                    tx.commit().await?;
+                    return Err(Error::Suspended {
+                        workflow_id: self.workflow_id,
+                    }
+                    .into());
+                }
+                (serde_json::Value::Null, None)
+            }
+        };
+
+        sqlx::query(
+            "INSERT INTO steps (workflow_id, step_id, name, kind, output)
+             VALUES ($1, $2, $3, 'recv', $4)",
+        )
+        .bind(self.workflow_id)
+        .bind(recv_id)
+        .bind(&name)
+        .bind(output)
+        .execute(&mut *tx)
+        .await?;
+
+        if std::env::var("CRASH_AFTER").is_ok_and(|v| v == name) {
+            eprintln!(">>> CRASH_AFTER={name}: aborting before COMMIT");
+            std::process::abort();
+        }
+
+        tx.commit().await?;
+        Ok(value)
+    }
+
+    pub async fn set_event<T: Serialize>(&mut self, key: &str, value: &T) -> anyhow::Result<()> {
+        let name = format!("durable::set_event:{key}");
+        let step_id = self.next_step;
+        self.next_step += 1;
+
+        if self
+            .saved_result::<()>(step_id, &name, "event")
+            .await?
+            .is_some()
+        {
+            return Ok(());
+        }
+        if self.replay_only {
+            return Err(Error::ReplayEnd { step_id }.into());
+        }
+
+        let value = serde_json::to_value(value)?;
+        let mut tx = self.pool.begin().await?;
+        self.fence(&mut tx).await?;
+
+        sqlx::query(
+            "INSERT INTO workflow_events (workflow_id, key, value)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (workflow_id, key) DO UPDATE SET value = EXCLUDED.value",
+        )
+        .bind(self.workflow_id)
+        .bind(key)
+        .bind(value)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO steps (workflow_id, step_id, name, kind)
+             VALUES ($1, $2, $3, 'event')",
+        )
+        .bind(self.workflow_id)
+        .bind(step_id)
+        .bind(&name)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn saved_result<T: DeserializeOwned>(

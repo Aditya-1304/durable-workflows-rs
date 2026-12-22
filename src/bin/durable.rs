@@ -1,0 +1,51 @@
+use durable::signal;
+use uuid::Uuid;
+
+const USAGE: &str = "usage:
+  durable signal <workflow-id> <topic> '<json>' [message-id]
+  durable list [--waiting]";
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let url = std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://postgres:pg@localhost:5432/postgres".to_string());
+    let pool = durable::connect(&url).await?;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+
+    match args.as_slice() {
+        ["signal", id, topic, json, rest @ ..] if rest.len() <= 1 => {
+            let id: Uuid = id.parse()?;
+            let payload = serde_json::from_str(json)?;
+            let message_id = rest
+                .first()
+                .map_or_else(|| Uuid::new_v4().to_string(), |m| m.to_string());
+            if signal::send(&pool, id, topic, payload, &message_id).await? {
+                println!("sent {message_id}");
+            } else {
+                println!("duplicate {message_id}, ignored");
+            }
+        }
+        ["list", rest @ ..] if matches!(rest, [] | ["--waiting"]) => {
+            let rows: Vec<(Uuid, String, String, Option<String>, Option<String>)> = sqlx::query_as(
+                "SELECT id, name, status, wait_reason, not_before::text
+                     FROM workflows
+                     WHERE NOT $1 OR (status = 'ENQUEUED' AND wait_reason IS NOT NULL)
+                     ORDER BY created_at DESC
+                     LIMIT 50",
+            )
+            .bind(!rest.is_empty())
+            .fetch_all(&pool)
+            .await?;
+            for (id, name, status, reason, wake) in rows {
+                println!(
+                    "{id}  {name:<16} {status:<10} {:<20} {}",
+                    reason.as_deref().unwrap_or("-"),
+                    wake.as_deref().unwrap_or("-")
+                );
+            }
+        }
+        _ => eprintln!("{USAGE}"),
+    }
+    Ok(())
+}
