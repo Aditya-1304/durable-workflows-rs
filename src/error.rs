@@ -18,6 +18,9 @@ pub enum Error {
     #[error("fenced: workflow {workflow_id} is no longer owned at epoch {epoch}")]
     Fenced { workflow_id: Uuid, epoch: i64 },
 
+    #[error("workflow {workflow_id} suspended")]
+    Suspended { workflow_id: Uuid },
+
     #[error("replay reached the end of the journal at step {step_id}")]
     ReplayEnd { step_id: i32 },
 

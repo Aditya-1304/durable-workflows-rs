@@ -64,6 +64,7 @@ pub async fn claim(
          SET status = 'RUNNING',
              executor_id = $1,
              epoch = w.epoch + 1,
+             wait_reason = NULL,
              lease_expires_at = now() + make_interval(secs => $4),
              updated_at = now()
          FROM picked

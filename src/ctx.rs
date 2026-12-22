@@ -1,9 +1,13 @@
 use crate::error::Error;
 use crate::registry::BoxFut;
 use crate::retry::{StepOptions, is_permanent};
+use chrono::{DateTime, Utc};
 use serde::{Serialize, de::DeserializeOwned};
 use sqlx::{PgConnection, PgPool};
+use std::time::Duration;
 use uuid::Uuid;
+
+const SUSPEND_AFTER: Duration = Duration::from_secs(5);
 
 pub struct WorkflowCtx {
     pool: PgPool,
@@ -282,6 +286,78 @@ impl WorkflowCtx {
             |_key| async { Ok(Uuid::new_v4()) },
         )
         .await
+    }
+
+    pub async fn sleep(&mut self, duration: Duration) -> anyhow::Result<()> {
+        let name = "durable::sleep";
+        let kind = "sleep";
+        let step_id = self.next_step;
+        self.next_step += 1;
+
+        let saved: Option<DateTime<Utc>> = self.saved_result(step_id, name, kind).await?;
+        let wake_at = match saved {
+            Some(wake_at) => wake_at,
+            None => {
+                if self.replay_only {
+                    return Err(Error::ReplayEnd { step_id }.into());
+                }
+                let wake_at: DateTime<Utc> =
+                    sqlx::query_scalar("SELECT now() + make_interval(secs => $1)")
+                        .bind(duration.as_secs_f64())
+                        .fetch_one(&self.pool)
+                        .await?;
+                let output = serde_json::to_value(wake_at)?;
+                self.save_step(step_id, name, kind, Some(output), None, 1)
+                    .await?;
+                wake_at
+            }
+        };
+
+        if self.replay_only {
+            return Ok(());
+        }
+        self.wait_until(wake_at, "sleep").await
+    }
+
+    async fn wait_until(&self, wake_at: DateTime<Utc>, reason: &str) -> anyhow::Result<()> {
+        let remaining: f64 = sqlx::query_scalar("SELECT EXTRACT(EPOCH FROM ($1 - now()))::float8")
+            .bind(wake_at)
+            .fetch_one(&self.pool)
+            .await?;
+
+        if remaining <= 0.0 {
+            return Ok(());
+        }
+        let remaining = Duration::from_secs_f64(remaining);
+        if remaining <= SUSPEND_AFTER {
+            tokio::time::sleep(remaining).await;
+            return Ok(());
+        }
+
+        let result = sqlx::query(
+            "UPDATE workflows
+             SET status = 'ENQUEUED', executor_id = NULL, lease_expires_at = NULL,
+                 not_before = $3, wait_reason = $4, updated_at = now()
+             WHERE id = $1 AND epoch = $2 AND status = 'RUNNING'",
+        )
+        .bind(self.workflow_id)
+        .bind(self.epoch)
+        .bind(wake_at)
+        .bind(reason)
+        .execute(&self.pool)
+        .await?;
+
+        if result.rows_affected() == 0 {
+            return Err(Error::Fenced {
+                workflow_id: self.workflow_id,
+                epoch: self.epoch,
+            }
+            .into());
+        }
+        Err(Error::Suspended {
+            workflow_id: self.workflow_id,
+        }
+        .into())
     }
 
     async fn saved_result<T: DeserializeOwned>(

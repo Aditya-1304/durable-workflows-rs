@@ -43,6 +43,10 @@ pub async fn run_workflow(
 
         Err(e) if e.downcast_ref::<sqlx::Error>().is_some() => return Err(e),
         Err(e) => match e.downcast_ref::<Error>() {
+            Some(Error::Suspended { .. }) => {
+                tracing::debug!(workflow_id = %id, "workflow suspended");
+                return Ok(());
+            }
             Some(fenced @ Error::Fenced { .. }) => {
                 tracing::warn!(workflow_id = %id, "{fenced}");
                 return Ok(());
