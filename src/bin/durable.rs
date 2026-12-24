@@ -1,9 +1,10 @@
-use durable::signal;
+use durable::{queue, signal};
 use uuid::Uuid;
 
 const USAGE: &str = "usage:
   durable signal <workflow-id> <topic> '<json>' [message-id]
-  durable list [--waiting]";
+  durable list [--waiting]
+  durable cancel <workflow-id>";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -24,6 +25,14 @@ async fn main() -> anyhow::Result<()> {
                 println!("sent {message_id}");
             } else {
                 println!("duplicate {message_id}, ignored");
+            }
+        }
+        ["cancel", id] => {
+            let id: Uuid = id.parse()?;
+            if queue::cancel(&pool, id).await? {
+                println!("cancelled {id}");
+            } else {
+                println!("{id} is not waiting or running, nothing to cancel");
             }
         }
         ["list", rest @ ..] if matches!(rest, [] | ["--waiting"]) => {

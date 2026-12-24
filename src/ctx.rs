@@ -138,7 +138,7 @@ impl WorkflowCtx {
         self.run_step(name, "step", opts, f).await
     }
 
-    async fn run_step<T, F, Fut>(
+    pub(crate) async fn run_step<T, F, Fut>(
         &mut self,
         name: &str,
         kind: &str,

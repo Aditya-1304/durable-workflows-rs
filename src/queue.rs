@@ -4,6 +4,8 @@ use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::child;
+
 #[derive(Debug, Clone, Default)]
 pub struct EnqueueOptions {
     pub id: Option<Uuid>,
@@ -135,4 +137,29 @@ pub async fn release_owned(pool: &PgPool, executor_id: &str) -> anyhow::Result<u
     .execute(pool)
     .await?;
     Ok(result.rows_affected())
+}
+
+pub async fn cancel(pool: &PgPool, id: Uuid) -> anyhow::Result<bool> {
+    let mut tx = pool.begin().await?;
+
+    let cancelled: Option<Option<Uuid>> = sqlx::query_scalar(
+        "UPDATE workflows
+         SET status = 'CANCELLED', executor_id = NULL, lease_expires_at = NULL,
+             not_before = NULL, wait_reason = NULL, updated_at = now()
+         WHERE id = $1 AND status IN ('ENQUEUED', 'RUNNING')
+         RETURNING parent_id",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some(parent_id) = cancelled else {
+        return Ok(false);
+    };
+    if let Some(parent_id) = parent_id {
+        child::notify_parent(&mut tx, parent_id, id, None, Some("cancelled".to_string())).await?;
+    }
+
+    tx.commit().await?;
+    Ok(true)
 }

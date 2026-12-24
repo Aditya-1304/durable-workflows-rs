@@ -8,6 +8,7 @@ pub mod queue;
 pub mod registry;
 pub mod replay;
 pub mod retry;
+pub mod saga;
 pub mod signal;
 pub mod worker;
 
