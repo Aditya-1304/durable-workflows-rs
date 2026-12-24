@@ -1,6 +1,6 @@
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use std::time::Duration;
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -13,11 +13,22 @@ pub async fn send(
     message_id: &str,
 ) -> anyhow::Result<bool> {
     let mut tx = pool.begin().await?;
+    let inserted = deliver(&mut tx, workflow_id, topic, payload, message_id).await?;
+    tx.commit().await?;
+    Ok(inserted)
+}
 
+pub(crate) async fn deliver(
+    conn: &mut PgConnection,
+    workflow_id: Uuid,
+    topic: &str,
+    payload: Value,
+    message_id: &str,
+) -> anyhow::Result<bool> {
     let found: Option<Uuid> =
         sqlx::query_scalar("SELECT id FROM workflows WHERE id = $1 FOR UPDATE")
             .bind(workflow_id)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut *conn)
             .await?;
     anyhow::ensure!(found.is_some(), "no workflow with id {workflow_id}");
 
@@ -30,7 +41,7 @@ pub async fn send(
     .bind(topic)
     .bind(message_id)
     .bind(payload)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?
     .rows_affected()
         == 1;
@@ -42,11 +53,10 @@ pub async fn send(
         )
         .bind(workflow_id)
         .bind(topic)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
     }
 
-    tx.commit().await?;
     Ok(inserted)
 }
 

@@ -3,7 +3,7 @@ use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::{ctx::WorkflowCtx, registry::Registry};
+use crate::{child, ctx::WorkflowCtx, registry::Registry};
 
 pub async fn start_workflow(
     pool: &PgPool,
@@ -59,20 +59,40 @@ pub async fn run_workflow(
         },
     };
 
-    let result = sqlx::query(
+    finish(pool, id, epoch, status, output, error).await
+}
+
+async fn finish(
+    pool: &PgPool,
+    id: Uuid,
+    epoch: i64,
+    status: &str,
+    output: Option<Value>,
+    error: Option<String>,
+) -> anyhow::Result<()> {
+    let mut tx = pool.begin().await?;
+
+    let updated: Option<Option<Uuid>> = sqlx::query_scalar(
         "UPDATE workflows SET status = $3, output = $4, error = $5, updated_at = now()
-         WHERE id = $1 AND epoch = $2 AND status = 'RUNNING'",
+         WHERE id = $1 AND epoch = $2 AND status = 'RUNNING'
+         RETURNING parent_id",
     )
     .bind(id)
     .bind(epoch)
     .bind(status)
-    .bind(output)
-    .bind(error)
-    .execute(pool)
+    .bind(&output)
+    .bind(&error)
+    .fetch_optional(&mut *tx)
     .await?;
 
-    if result.rows_affected() == 0 {
-        tracing::warn!(workflow_id = %id, epoch, "fenced: final status discarded");
+    match updated {
+        None => tracing::warn!(workflow_id = %id, epoch, "fenced: final status discarded"),
+        Some(parent_id) => {
+            if let Some(parent_id) = parent_id {
+                child::notify_parent(&mut tx, parent_id, id, output, error).await?;
+            }
+            tx.commit().await?;
+        }
     }
     Ok(())
 }

@@ -21,6 +21,9 @@ pub enum Error {
     #[error("workflow {workflow_id} suspended")]
     Suspended { workflow_id: Uuid },
 
+    #[error("child workflow {child_id} failed: {message}")]
+    ChildFailed { child_id: Uuid, message: String },
+
     #[error("replay reached the end of the journal at step {step_id}")]
     ReplayEnd { step_id: i32 },
 

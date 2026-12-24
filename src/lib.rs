@@ -1,5 +1,6 @@
 use sqlx::{PgPool, postgres::PgPoolOptions};
 
+pub mod child;
 pub mod ctx;
 pub mod error;
 pub mod executor;

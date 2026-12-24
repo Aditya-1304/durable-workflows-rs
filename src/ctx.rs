@@ -10,11 +10,11 @@ use uuid::Uuid;
 const SUSPEND_AFTER: Duration = Duration::from_secs(5);
 
 pub struct WorkflowCtx {
-    pool: PgPool,
-    workflow_id: Uuid,
+    pub(crate) pool: PgPool,
+    pub(crate) workflow_id: Uuid,
     epoch: i64,
-    next_step: i32,
-    replay_only: bool,
+    pub(crate) next_step: i32,
+    pub(crate) replay_only: bool,
 }
 
 impl WorkflowCtx {
@@ -238,7 +238,7 @@ impl WorkflowCtx {
         Ok(())
     }
 
-    async fn fence(&self, conn: &mut PgConnection) -> anyhow::Result<()> {
+    pub(crate) async fn fence(&self, conn: &mut PgConnection) -> anyhow::Result<()> {
         let result = sqlx::query(
             "UPDATE workflows SET updated_at = now()
              WHERE id = $1 AND epoch = $2 AND status = 'RUNNING'",
@@ -520,7 +520,7 @@ impl WorkflowCtx {
         Ok(())
     }
 
-    async fn saved_result<T: DeserializeOwned>(
+    pub(crate) async fn saved_result<T: DeserializeOwned>(
         &self,
         step_id: i32,
         name: &str,
