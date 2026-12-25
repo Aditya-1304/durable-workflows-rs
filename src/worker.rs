@@ -8,7 +8,7 @@ use sqlx::PgPool;
 use tokio::{sync::Semaphore, task::JoinSet};
 use uuid::Uuid;
 
-use crate::{executor, queue, registry::Registry, version};
+use crate::{executor, failpoint::crash_point, queue, registry::Registry, version};
 
 const MIN_IDLE: Duration = Duration::from_millis(100);
 const MAX_IDLE: Duration = Duration::from_secs(2);
@@ -176,6 +176,7 @@ async fn heartbeat_loop(pool: PgPool, config: WorkerConfig, running: Running) {
         if ids.is_empty() {
             continue;
         }
+        crash_point!("heartbeat.before");
         if let Err(e) = queue::heartbeat(&pool, &config.executor_id, &ids, config.lease).await {
             tracing::warn!("heartbeat failed: {e:#}");
         }

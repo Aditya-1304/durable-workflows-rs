@@ -4,7 +4,7 @@ use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::{child, version};
+use crate::{child, failpoint::crash_point, version};
 
 #[derive(Debug, Clone, Default)]
 pub struct EnqueueOptions {
@@ -84,6 +84,7 @@ pub async fn claim(
     .fetch_all(pool)
     .await?;
 
+    crash_point!("claim.after_commit", !claimed.is_empty());
     Ok(claimed)
 }
 

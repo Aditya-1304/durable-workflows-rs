@@ -5,7 +5,7 @@ use serde_json::Value;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use crate::{ctx::WorkflowCtx, error::Error, signal};
+use crate::{ctx::WorkflowCtx, error::Error, failpoint::crash_point, signal};
 
 const WAIT_FOREVER: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
 
@@ -94,6 +94,8 @@ impl WorkflowCtx {
         .execute(&mut *tx)
         .await?;
 
+        crash_point!("child.after_insert_before_record");
+
         sqlx::query(
             "INSERT INTO steps (workflow_id, step_id, name, kind, output)
              VALUES ($1, $2, $3, 'child', $4)",
@@ -106,6 +108,7 @@ impl WorkflowCtx {
         .await?;
 
         tx.commit().await?;
+        crash_point!("checkpoint.after_commit_before_return");
         Ok(ChildHandle { id })
     }
 }

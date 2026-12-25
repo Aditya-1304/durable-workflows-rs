@@ -3,7 +3,7 @@ use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::{child, ctx::WorkflowCtx, registry::Registry, version};
+use crate::{child, ctx::WorkflowCtx, failpoint::crash_point, registry::Registry, version};
 
 pub async fn start_workflow(
     pool: &PgPool,
@@ -74,6 +74,7 @@ async fn finish(
     output: Option<Value>,
     error: Option<String>,
 ) -> anyhow::Result<()> {
+    crash_point!("complete.before_status");
     let mut tx = pool.begin().await?;
 
     let updated: Option<Option<Uuid>> = sqlx::query_scalar(

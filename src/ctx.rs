@@ -1,4 +1,5 @@
 use crate::error::Error;
+use crate::failpoint::crash_point;
 use crate::registry::BoxFut;
 use crate::retry::{StepOptions, is_permanent};
 use chrono::{DateTime, Utc};
@@ -59,10 +60,12 @@ impl WorkflowCtx {
             return Err(Error::ReplayEnd { step_id }.into());
         }
 
+        crash_point!("step.before_run");
         let mut tx = self.pool.begin().await?;
 
         match f(&mut *tx).await {
             Ok(value) => {
+                crash_point!("step.after_run_before_checkpoint");
                 self.fence(&mut tx).await?;
 
                 sqlx::query(
@@ -83,6 +86,7 @@ impl WorkflowCtx {
                 }
 
                 tx.commit().await?;
+                crash_point!("checkpoint.after_commit_before_return");
                 Ok(value)
             }
             Err(e) => {
@@ -161,6 +165,7 @@ impl WorkflowCtx {
             return Err(Error::ReplayEnd { step_id }.into());
         }
 
+        crash_point!("step.before_run");
         let mut attempt: i32 = 0;
         let outcome = loop {
             attempt += 1;
@@ -179,6 +184,9 @@ impl WorkflowCtx {
                 }
             }
         };
+
+        crash_point!("saga.after_compensation_run", kind == "compensate");
+        crash_point!("step.after_run_before_checkpoint");
 
         if std::env::var("CRASH_AFTER").is_ok_and(|v| v == name) {
             eprintln!(">>> CRASH_AFTER={name}: aborting before the checkpoint is saved");
@@ -235,6 +243,7 @@ impl WorkflowCtx {
         .await?;
 
         tx.commit().await?;
+        crash_point!("checkpoint.after_commit_before_return");
         Ok(())
     }
 
@@ -309,6 +318,7 @@ impl WorkflowCtx {
                 let output = serde_json::to_value(wake_at)?;
                 self.save_step(step_id, name, kind, Some(output), None, 1)
                     .await?;
+                crash_point!("sleep.after_record_before_suspend");
                 wake_at
             }
         };
@@ -471,7 +481,9 @@ impl WorkflowCtx {
             std::process::abort();
         }
 
+        crash_point!("recv.after_consume_before_commit", value.is_some());
         tx.commit().await?;
+        crash_point!("checkpoint.after_commit_before_return");
         Ok(value)
     }
 
@@ -517,6 +529,7 @@ impl WorkflowCtx {
         .await?;
 
         tx.commit().await?;
+        crash_point!("checkpoint.after_commit_before_return");
         Ok(())
     }
 
