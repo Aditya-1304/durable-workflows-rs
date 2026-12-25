@@ -168,3 +168,86 @@ pub async fn cancel(pool: &PgPool, id: Uuid) -> anyhow::Result<bool> {
     tx.commit().await?;
     Ok(true)
 }
+
+pub async fn fork(
+    pool: &PgPool,
+    source: Uuid,
+    from_step: i32,
+    app_version: &str,
+) -> anyhow::Result<Uuid> {
+    let mut tx = pool.begin().await?;
+
+    let recorded: Option<i64> = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM steps WHERE workflow_id = w.id AND step_id < $2)
+         FROM workflows w WHERE w.id = $1
+         FOR UPDATE",
+    )
+    .bind(source)
+    .bind(from_step)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(recorded) = recorded else {
+        anyhow::bail!("no workflow with id {source}");
+    };
+    anyhow::ensure!(
+        from_step >= 0 && recorded == i64::from(from_step),
+        "cannot fork from step {from_step}: only {recorded} earlier steps are recorded"
+    );
+
+    let unfinished_children: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM steps c
+         WHERE c.workflow_id = $1 AND c.step_id < $2 AND c.kind = 'child'
+           AND NOT EXISTS (
+             SELECT 1 FROM steps r
+             WHERE r.workflow_id = $1 AND r.step_id < $2 AND r.kind = 'recv'
+               AND r.name = 'durable::recv:__child_done:' || (c.output #>> '{}'))",
+    )
+    .bind(source)
+    .bind(from_step)
+    .fetch_one(&mut *tx)
+    .await?;
+    anyhow::ensure!(
+        unfinished_children == 0,
+        "cannot fork from step {from_step}: a child started before it reports only to the original"
+    );
+
+    let id = Uuid::new_v4();
+
+    sqlx::query(
+        "INSERT INTO workflows (id, name, input, status, queue_name, priority, app_version)
+         SELECT $1, name, input, 'ENQUEUED', queue_name, priority, $3
+         FROM workflows WHERE id = $2",
+    )
+    .bind(id)
+    .bind(source)
+    .bind(app_version)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO steps (workflow_id, step_id, name, kind, output, error, attempts, completed_at)
+         SELECT $1, step_id, name, kind, output, error, attempts, completed_at
+         FROM steps WHERE workflow_id = $2 AND step_id < $3",
+    )
+    .bind(id)
+    .bind(source)
+    .bind(from_step)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO workflow_events (workflow_id, key, value)
+         SELECT $1, e.key, e.value FROM workflow_events e
+         WHERE e.workflow_id = $2 AND EXISTS (
+             SELECT 1 FROM steps s
+             WHERE s.workflow_id = $1 AND s.kind = 'event'
+               AND s.name = 'durable::set_event:' || e.key)",
+    )
+    .bind(id)
+    .bind(source)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(id)
+}

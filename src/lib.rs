@@ -4,6 +4,7 @@ pub mod child;
 pub mod ctx;
 pub mod error;
 pub mod executor;
+pub mod fixture;
 pub mod queue;
 pub mod registry;
 pub mod replay;

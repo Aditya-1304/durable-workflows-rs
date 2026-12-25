@@ -1,10 +1,12 @@
-use durable::{queue, signal};
+use durable::{fixture, queue, signal, version};
 use uuid::Uuid;
 
 const USAGE: &str = "usage:
   durable signal <workflow-id> <topic> '<json>' [message-id]
   durable list [--waiting | --by-version]
-  durable cancel <workflow-id>";
+  durable cancel <workflow-id>
+  durable export <workflow-id>
+  durable fork <workflow-id> --from-step <n> [--app-version <version>]";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -34,6 +36,17 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 println!("{id} is not waiting or running, nothing to cancel");
             }
+        }
+        ["export", id] => {
+            let fixture = fixture::export(&pool, id.parse()?).await?;
+            println!("{}", serde_json::to_string_pretty(&fixture)?);
+        }
+        ["fork", id, "--from-step", step, rest @ ..]
+            if matches!(rest, [] | ["--app-version", _]) =>
+        {
+            let app_version = rest.get(1).copied().unwrap_or(version::DEFAULT);
+            let forked = queue::fork(&pool, id.parse()?, step.parse()?, app_version).await?;
+            println!("{forked}");
         }
         ["list", "--by-version"] => {
             let rows: Vec<(String, String, i64)> = sqlx::query_as(

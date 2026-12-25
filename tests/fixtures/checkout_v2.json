@@ -1,0 +1,47 @@
+{
+  "name": "checkout",
+  "input": 0,
+  "error": null,
+  "steps": [
+    {
+      "step_id": 0,
+      "name": "reserve",
+      "kind": "step",
+      "output": null,
+      "error": null,
+      "attempts": 1
+    },
+    {
+      "step_id": 1,
+      "name": "durable::patch:fraud-check",
+      "kind": "patch",
+      "output": null,
+      "error": null,
+      "attempts": 1
+    },
+    {
+      "step_id": 2,
+      "name": "fraud_check",
+      "kind": "step",
+      "output": null,
+      "error": null,
+      "attempts": 1
+    },
+    {
+      "step_id": 3,
+      "name": "durable::sleep",
+      "kind": "sleep",
+      "output": "2026-12-25T17:03:36.999032Z",
+      "error": null,
+      "attempts": 1
+    },
+    {
+      "step_id": 4,
+      "name": "charge",
+      "kind": "step",
+      "output": null,
+      "error": null,
+      "attempts": 1
+    }
+  ]
+}

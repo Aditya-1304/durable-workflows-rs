@@ -1,0 +1,31 @@
+{
+  "name": "checkout",
+  "input": 4,
+  "error": null,
+  "steps": [
+    {
+      "step_id": 0,
+      "name": "reserve",
+      "kind": "step",
+      "output": null,
+      "error": null,
+      "attempts": 1
+    },
+    {
+      "step_id": 1,
+      "name": "durable::sleep",
+      "kind": "sleep",
+      "output": "2026-12-25T17:03:36.019376Z",
+      "error": null,
+      "attempts": 1
+    },
+    {
+      "step_id": 2,
+      "name": "charge",
+      "kind": "step",
+      "output": null,
+      "error": null,
+      "attempts": 1
+    }
+  ]
+}
