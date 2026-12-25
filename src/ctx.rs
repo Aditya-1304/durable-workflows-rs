@@ -207,7 +207,7 @@ impl WorkflowCtx {
         }
     }
 
-    async fn save_step(
+    pub(crate) async fn save_step(
         &self,
         step_id: i32,
         name: &str,
