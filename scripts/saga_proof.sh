@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 container="${PG_CONTAINER:-pg}"
-db="durable_day6_$$"
+db="durable_saga_$$"
 pids=()
 
 docker start "$container" >/dev/null

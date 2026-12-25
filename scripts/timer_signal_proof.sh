@@ -24,7 +24,7 @@ cargo test --workspace
 
 if [[ "$mode" != "--quick" ]]; then
   echo "=== long proofs: 2 minute sleep and 10,000 sleepers"
-  cargo test --release --test day5 -- --ignored --test-threads=1 --nocapture
+  cargo test --release --test timers_signals -- --ignored --test-threads=1 --nocapture
 fi
 
 echo "=== ALL PASSED"

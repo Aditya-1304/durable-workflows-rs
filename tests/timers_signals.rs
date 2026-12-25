@@ -47,7 +47,7 @@ async fn setup() -> anyhow::Result<(PgPool, String)> {
     let url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://postgres:pg@localhost/postgres".into());
     let pool = durable::connect(&url).await?;
-    Ok((pool, format!("test-day5-{}", Uuid::new_v4())))
+    Ok((pool, format!("test-timers-signals-{}", Uuid::new_v4())))
 }
 
 fn registry() -> (Arc<Registry>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
