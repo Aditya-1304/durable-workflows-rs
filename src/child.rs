@@ -82,8 +82,8 @@ impl WorkflowCtx {
         self.fence(&mut tx).await?;
 
         sqlx::query(
-            "INSERT INTO workflows (id, name, input, status, queue_name, priority, parent_id)
-             SELECT $1, $2, $3, 'ENQUEUED', queue_name, priority, id
+            "INSERT INTO workflows (id, name, input, status, queue_name, priority, parent_id, app_version)
+             SELECT $1, $2, $3, 'ENQUEUED', queue_name, priority, id, app_version
              FROM workflows WHERE id = $4
              ON CONFLICT (id) DO NOTHING",
         )

@@ -3,7 +3,7 @@ use uuid::Uuid;
 
 const USAGE: &str = "usage:
   durable signal <workflow-id> <topic> '<json>' [message-id]
-  durable list [--waiting]
+  durable list [--waiting | --by-version]
   durable cancel <workflow-id>";
 
 #[tokio::main]
@@ -33,6 +33,18 @@ async fn main() -> anyhow::Result<()> {
                 println!("cancelled {id}");
             } else {
                 println!("{id} is not waiting or running, nothing to cancel");
+            }
+        }
+        ["list", "--by-version"] => {
+            let rows: Vec<(String, String, i64)> = sqlx::query_as(
+                "SELECT app_version, status, count(*) FROM workflows
+                     GROUP BY app_version, status
+                     ORDER BY app_version, status",
+            )
+            .fetch_all(&pool)
+            .await?;
+            for (version, status, count) in rows {
+                println!("{version:<20} {status:<16} {count}");
             }
         }
         ["list", rest @ ..] if matches!(rest, [] | ["--waiting"]) => {

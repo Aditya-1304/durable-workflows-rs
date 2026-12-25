@@ -8,7 +8,7 @@ use sqlx::PgPool;
 use tokio::{sync::Semaphore, task::JoinSet};
 use uuid::Uuid;
 
-use crate::{executor, queue, registry::Registry};
+use crate::{executor, queue, registry::Registry, version};
 
 const MIN_IDLE: Duration = Duration::from_millis(100);
 const MAX_IDLE: Duration = Duration::from_secs(2);
@@ -17,6 +17,7 @@ const MAX_IDLE: Duration = Duration::from_secs(2);
 pub struct WorkerConfig {
     pub executor_id: String,
     pub queue: String,
+    pub app_version: String,
     pub concurrency: usize,
     pub lease: Duration,
     pub heartbeat: Duration,
@@ -29,6 +30,7 @@ impl WorkerConfig {
         Self {
             executor_id: Uuid::new_v4().to_string(),
             queue: queue.into(),
+            app_version: version::DEFAULT.to_string(),
             concurrency: 10,
             lease: Duration::from_secs(30),
             heartbeat: Duration::from_secs(10),
@@ -83,7 +85,11 @@ pub async fn run(
         config.clone(),
         running.clone(),
     ));
-    background.spawn(reaper_loop(pool.clone(), config.reap_every));
+    background.spawn(reaper_loop(
+        pool.clone(),
+        config.app_version.clone(),
+        config.reap_every,
+    ));
 
     tokio::pin!(shutdown);
 
@@ -103,6 +109,7 @@ pub async fn run(
             &config.queue,
             free,
             config.lease,
+            &config.app_version,
         )
         .await
         .unwrap_or_else(|e| {
@@ -175,11 +182,11 @@ async fn heartbeat_loop(pool: PgPool, config: WorkerConfig, running: Running) {
     }
 }
 
-async fn reaper_loop(pool: PgPool, every: Duration) {
+async fn reaper_loop(pool: PgPool, app_version: String, every: Duration) {
     let mut tick = tokio::time::interval(every);
     loop {
         tick.tick().await;
-        match queue::reap(&pool).await {
+        match queue::reap(&pool, &app_version).await {
             Ok(0) => {}
             Ok(count) => tracing::warn!(count, "reaped expired leases"),
             Err(e) => tracing::warn!("reaper failed: {e:#}"),

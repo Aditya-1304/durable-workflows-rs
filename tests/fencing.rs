@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use durable::{ctx::WorkflowCtx, error::Error, executor, queue, registry::Registry};
+use durable::{ctx::WorkflowCtx, error::Error, executor, queue, registry::Registry, version};
 use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -25,12 +25,16 @@ async fn zombie_cannot_write() -> anyhow::Result<()> {
     let name = format!("test-fence-{}", Uuid::new_v4());
     let id = queue::enqueue(&pool, &name, "noop", json!(null), Default::default()).await?;
     let lease = Duration::from_secs(30);
-    let a = queue::claim(&pool, "a", &name, 1, lease).await?.remove(0);
+    let a = queue::claim(&pool, "a", &name, 1, lease, version::DEFAULT)
+        .await?
+        .remove(0);
     sqlx::query("UPDATE workflows SET status = 'ENQUEUED', executor_id = NULL WHERE id = $1")
         .bind(id)
         .execute(&pool)
         .await?;
-    let b = queue::claim(&pool, "b", &name, 1, lease).await?.remove(0);
+    let b = queue::claim(&pool, "b", &name, 1, lease, version::DEFAULT)
+        .await?
+        .remove(0);
     assert_eq!((a.epoch, b.epoch), (1, 2));
 
     let mut zombie = WorkflowCtx::new(pool.clone(), id, a.epoch);

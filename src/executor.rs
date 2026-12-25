@@ -3,7 +3,7 @@ use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::{child, ctx::WorkflowCtx, registry::Registry};
+use crate::{child, ctx::WorkflowCtx, registry::Registry, version};
 
 pub async fn start_workflow(
     pool: &PgPool,
@@ -13,12 +13,16 @@ pub async fn start_workflow(
 ) -> anyhow::Result<Uuid> {
     let id = Uuid::new_v4();
 
-    sqlx::query("INSERT INTO workflows (id, name, input, status) VALUES ($1, $2, $3, 'RUNNING')")
-        .bind(id)
-        .bind(name)
-        .bind(&input)
-        .execute(pool)
-        .await?;
+    sqlx::query(
+        "INSERT INTO workflows (id, name, input, status, app_version)
+         VALUES ($1, $2, $3, 'RUNNING', $4)",
+    )
+    .bind(id)
+    .bind(name)
+    .bind(&input)
+    .bind(version::DEFAULT)
+    .execute(pool)
+    .await?;
 
     run_workflow(pool, registry, id, name, input, 0).await?;
     Ok(id)
@@ -100,8 +104,10 @@ async fn finish(
 pub async fn recover(pool: &PgPool, registry: &Registry) -> anyhow::Result<()> {
     let rows: Vec<(Uuid, String, Value, i64)> = sqlx::query_as(
         "SELECT id, name, input, epoch FROM workflows
-         WHERE status = 'RUNNING' AND executor_id IS NULL ORDER BY created_at",
+         WHERE status = 'RUNNING' AND executor_id IS NULL AND app_version = $1
+         ORDER BY created_at",
     )
+    .bind(version::DEFAULT)
     .fetch_all(pool)
     .await?;
 

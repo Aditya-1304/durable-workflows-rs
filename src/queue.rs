@@ -4,12 +4,13 @@ use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::child;
+use crate::{child, version};
 
 #[derive(Debug, Clone, Default)]
 pub struct EnqueueOptions {
     pub id: Option<Uuid>,
     pub priority: i32,
+    pub app_version: Option<String>,
 }
 
 pub async fn enqueue(
@@ -22,8 +23,8 @@ pub async fn enqueue(
     let id = opts.id.unwrap_or_else(Uuid::new_v4);
 
     sqlx::query(
-        "INSERT INTO workflows (id, name, input, status, queue_name, priority)
-         VALUES ($1, $2, $3, 'ENQUEUED', $4, $5)
+        "INSERT INTO workflows (id, name, input, status, queue_name, priority, app_version)
+         VALUES ($1, $2, $3, 'ENQUEUED', $4, $5, $6)
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(id)
@@ -31,6 +32,7 @@ pub async fn enqueue(
     .bind(input)
     .bind(queue)
     .bind(opts.priority)
+    .bind(opts.app_version.as_deref().unwrap_or(version::DEFAULT))
     .execute(pool)
     .await?;
 
@@ -52,11 +54,12 @@ pub async fn claim(
     queue: &str,
     limit: i64,
     lease: Duration,
+    app_version: &str,
 ) -> anyhow::Result<Vec<Claimed>> {
     let claimed = sqlx::query_as::<_, Claimed>(
         "WITH picked AS MATERIALIZED (
              SELECT id FROM workflows
-             WHERE status = 'ENQUEUED' AND queue_name = $2
+             WHERE status = 'ENQUEUED' AND queue_name = $2 AND app_version = $5
                AND (not_before IS NULL OR not_before <= now())
              ORDER BY priority, created_at
              LIMIT $3
@@ -77,6 +80,7 @@ pub async fn claim(
     .bind(queue)
     .bind(limit)
     .bind(lease.as_secs_f64())
+    .bind(app_version)
     .fetch_all(pool)
     .await?;
 
@@ -116,12 +120,13 @@ pub async fn heartbeat(
     Ok(())
 }
 
-pub async fn reap(pool: &PgPool) -> anyhow::Result<u64> {
+pub async fn reap(pool: &PgPool, app_version: &str) -> anyhow::Result<u64> {
     let result = sqlx::query(
         "UPDATE workflows
          SET status = 'ENQUEUED', executor_id = NULL, lease_expires_at = NULL, updated_at = now()
-         WHERE status = 'RUNNING' AND lease_expires_at < now()",
+         WHERE status = 'RUNNING' AND lease_expires_at < now() AND app_version = $1",
     )
+    .bind(app_version)
     .execute(pool)
     .await?;
     Ok(result.rows_affected())

@@ -1,6 +1,7 @@
 use std::{collections::HashSet, time::Duration};
 
 use durable::queue::{EnqueueOptions, claim, enqueue};
+use durable::version;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -45,10 +46,10 @@ async fn concurrent_claims_never_overlap() -> anyhow::Result<()> {
 
     let lease = Duration::from_secs(30);
     let (a, b, c, d) = tokio::try_join!(
-        claim(&pool, "a", &queue, 5, lease),
-        claim(&pool, "b", &queue, 5, lease),
-        claim(&pool, "c", &queue, 5, lease),
-        claim(&pool, "d", &queue, 5, lease),
+        claim(&pool, "a", &queue, 5, lease, version::DEFAULT),
+        claim(&pool, "b", &queue, 5, lease, version::DEFAULT),
+        claim(&pool, "c", &queue, 5, lease, version::DEFAULT),
+        claim(&pool, "d", &queue, 5, lease, version::DEFAULT),
     )?;
 
     let all: Vec<Uuid> = [a, b, c, d].into_iter().flatten().map(|w| w.id).collect();

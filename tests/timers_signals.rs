@@ -503,13 +503,14 @@ async fn ten_thousand_sleepers_use_flat_memory() -> anyhow::Result<()> {
     let idle = rss_kb()?;
 
     sqlx::query(
-        "INSERT INTO workflows (id, name, input, status, queue_name)
-         SELECT gen_random_uuid(), 'nap', to_jsonb($1::bigint), 'ENQUEUED', $2
+        "INSERT INTO workflows (id, name, input, status, queue_name, app_version)
+         SELECT gen_random_uuid(), 'nap', to_jsonb($1::bigint), 'ENQUEUED', $2, $4
          FROM generate_series(1, $3)",
     )
     .bind(secs as i64)
     .bind(&name)
     .bind(SLEEPERS)
+    .bind(durable::version::DEFAULT)
     .execute(&pool)
     .await?;
 
