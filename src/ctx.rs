@@ -1,5 +1,5 @@
 use crate::error::Error;
-use crate::failpoint::crash_point;
+use crate::failpoint::{crash_point, stamp_epoch};
 use crate::registry::BoxFut;
 use crate::retry::{StepOptions, is_permanent};
 use chrono::{DateTime, Utc};
@@ -248,13 +248,14 @@ impl WorkflowCtx {
     }
 
     pub(crate) async fn fence(&self, conn: &mut PgConnection) -> anyhow::Result<()> {
+        stamp_epoch(conn, self.epoch).await?;
         let result = sqlx::query(
             "UPDATE workflows SET updated_at = now()
              WHERE id = $1 AND epoch = $2 AND status = 'RUNNING'",
         )
         .bind(self.workflow_id)
         .bind(self.epoch)
-        .execute(conn)
+        .execute(&mut *conn)
         .await?;
 
         if result.rows_affected() == 0 {
@@ -344,8 +345,9 @@ impl WorkflowCtx {
             return Ok(());
         }
 
-        let mut conn = self.pool.acquire().await?;
-        self.suspend(&mut conn, wake_at, reason).await?;
+        let mut tx = self.pool.begin().await?;
+        self.suspend(&mut tx, wake_at, reason).await?;
+        tx.commit().await?;
         Err(Error::Suspended {
             workflow_id: self.workflow_id,
         }
@@ -358,6 +360,7 @@ impl WorkflowCtx {
         wake_at: DateTime<Utc>,
         reason: &str,
     ) -> anyhow::Result<()> {
+        stamp_epoch(conn, self.epoch).await?;
         let result = sqlx::query(
             "UPDATE workflows
              SET status = 'ENQUEUED', executor_id = NULL, lease_expires_at = NULL,
@@ -368,7 +371,7 @@ impl WorkflowCtx {
         .bind(self.epoch)
         .bind(wake_at)
         .bind(reason)
-        .execute(conn)
+        .execute(&mut *conn)
         .await?;
 
         if result.rows_affected() == 0 {

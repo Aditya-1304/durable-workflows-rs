@@ -10,3 +10,17 @@ macro_rules! crash_point {
 }
 
 pub(crate) use crash_point;
+
+#[cfg(feature = "failpoints")]
+pub(crate) async fn stamp_epoch(conn: &mut sqlx::PgConnection, epoch: i64) -> sqlx::Result<()> {
+    sqlx::query("SELECT set_config('durable.writer_epoch', $1, true)")
+        .bind(epoch.to_string())
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+#[cfg(not(feature = "failpoints"))]
+pub(crate) async fn stamp_epoch(_: &mut sqlx::PgConnection, _: i64) -> sqlx::Result<()> {
+    Ok(())
+}
