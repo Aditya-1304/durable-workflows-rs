@@ -6,7 +6,7 @@ durable is a library. Your application is the worker, and workers coordinate onl
 
 A workflow is an async function. Every operation on `WorkflowCtx` takes the next step number and records its result in the `steps` table, keyed by `(workflow_id, step_id)`.
 
-To resume a workflow, a worker runs the function from the top. An operation that has a journal entry returns the saved result. The first one without an entry executes.
+To resume a workflow, a worker loads its journal and runs the function from the top. An operation that has a journal entry returns the saved result. The first one without an entry executes.
 
 | Operation | Journal entry |
 |-----------|---------------|
@@ -26,6 +26,8 @@ Workers claim `ENQUEUED` workflows with `FOR UPDATE SKIP LOCKED`. A claim sets a
 
 Heartbeats extend the lease. When a lease expires, a reaper returns the workflow to the queue. Every checkpoint and final status requires the current epoch, so a worker that lost its lease cannot write.
 
+`Worker::start` skips the queue: it records the workflow as already owned by the calling worker and runs it at once. If the worker is full, stopping or does not have the workflow registered, the workflow is queued instead. A workflow started this way has a lease like any other, so another worker takes over if the process dies.
+
 | Setting | Default |
 |---------|---------|
 | Concurrency | 10 workflows |
@@ -35,7 +37,7 @@ Heartbeats extend the lease. When a lease expires, a reaper returns the workflow
 | Heartbeat | 10 s |
 | Reaper interval | 15 s |
 
-Set the pool size with `durable::connect_with`. Steps wait for a free connection, so busy workers benefit from a larger pool, within Postgres's `max_connections`.
+Set the pool size with `durable::connect_with(url, durable::pool_options().max_connections(n))`. `pool_options` checks a connection before use only if it has been idle for a second, which saves a round trip per query. Steps wait for a free connection, so busy workers benefit from a larger pool, within Postgres's `max_connections`.
 
 ## Wake-ups
 

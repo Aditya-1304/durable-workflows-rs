@@ -1,6 +1,6 @@
 # durable: Postgres-Native Durable Execution for Rust
 
-#### [Design](docs/design.md) • [Guarantees](docs/guarantees.md) • [Crash report](docs/crash-report.md) • [Examples](examples) • [Contributing](CONTRIBUTING.md)
+#### [Design](docs/design.md) • [Guarantees](docs/guarantees.md) • [Crash report](docs/crash-report.md) • [Benchmarks](docs/benchmarks.md) • [Examples](examples) • [Contributing](CONTRIBUTING.md)
 
 ---
 
@@ -48,6 +48,7 @@ worker::run(pool, Arc::new(registry), WorkerConfig::new("orders"), async {
 | Database writes committed with their checkpoint | `tx_step` |
 | Recorded time and randomness | `now`, `random_u64`, `uuid` |
 | Queues, leases and fencing | `queue::enqueue`, `worker::run` |
+| Immediate start inside a worker process | `Worker::start` |
 | Durable sleep | `sleep` |
 | Signals and events | `recv`, `signal::send`, `set_event`, `signal::get_event` |
 | Child workflows | `start_child` |

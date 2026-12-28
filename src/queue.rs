@@ -50,6 +50,7 @@ pub struct Claimed {
     pub name: String,
     pub input: Value,
     pub epoch: i64,
+    pub parent_id: Option<Uuid>,
 }
 
 pub async fn claim(
@@ -78,7 +79,7 @@ pub async fn claim(
              updated_at = now()
          FROM picked
          WHERE w.id = picked.id
-         RETURNING w.id, w.name, w.input, w.epoch",
+         RETURNING w.id, w.name, w.input, w.epoch, w.parent_id",
     )
     .bind(executor_id)
     .bind(queue)
@@ -90,6 +91,41 @@ pub async fn claim(
 
     crash_point!("claim.after_commit", !claimed.is_empty());
     Ok(claimed)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn insert_running(
+    pool: &PgPool,
+    id: Uuid,
+    name: &str,
+    input: &Value,
+    priority: i32,
+    queue: &str,
+    executor_id: &str,
+    lease: Duration,
+    app_version: &str,
+) -> anyhow::Result<bool> {
+    let inserted = sqlx::query(
+        "INSERT INTO workflows (id, name, input, status, queue_name, priority, app_version,
+                                executor_id, epoch, lease_expires_at)
+         VALUES ($1, $2, $3, 'RUNNING', $4, $5, $6, $7, 1, now() + make_interval(secs => $8))
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(id)
+    .bind(name)
+    .bind(input)
+    .bind(queue)
+    .bind(priority)
+    .bind(app_version)
+    .bind(executor_id)
+    .bind(lease.as_secs_f64())
+    .execute(pool)
+    .await?
+    .rows_affected()
+        == 1;
+
+    crash_point!("start.after_commit", inserted);
+    Ok(inserted)
 }
 
 pub async fn release(pool: &PgPool, id: Uuid, epoch: i64) -> anyhow::Result<()> {
@@ -236,8 +272,8 @@ pub async fn fork(
     let id = Uuid::new_v4();
 
     let queue: String = sqlx::query_scalar(
-        "INSERT INTO workflows (id, name, input, status, queue_name, priority, app_version)
-         SELECT $1, name, input, 'ENQUEUED', queue_name, priority, $3
+        "INSERT INTO workflows (id, name, input, status, queue_name, priority, app_version, epoch)
+         SELECT $1, name, input, 'ENQUEUED', queue_name, priority, $3, 1
          FROM workflows WHERE id = $2
          RETURNING queue_name",
     )

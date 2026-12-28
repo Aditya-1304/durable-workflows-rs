@@ -12,6 +12,7 @@ use durable::{
     worker::{self, WorkerConfig},
 };
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
@@ -142,6 +143,83 @@ async fn idle_worker_is_woken_without_polling() -> anyhow::Result<()> {
         })
         .await??;
     }
+    worker.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_lost_lease_fences_only_its_own_workflow() -> anyhow::Result<()> {
+    let url = std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://postgres:pg@localhost/postgres".into());
+    let pool = durable::connect(&url).await?;
+    let name = Uuid::new_v4().to_string();
+    let gate = Arc::new(Semaphore::new(0));
+
+    let mut registry = Registry::new();
+    let held = gate.clone();
+    registry.register("gated", move |ctx, _: Value| {
+        let gate = held.clone();
+        Box::pin(async move {
+            ctx.step("wait", || async {
+                gate.acquire().await?.forget();
+                Ok(())
+            })
+            .await
+        })
+    });
+    let mut config = WorkerConfig::new(&name);
+    config.concurrency = 20;
+    let worker = tokio::spawn(worker::run(
+        pool.clone(),
+        Arc::new(registry),
+        config,
+        std::future::pending(),
+    ));
+    for _ in 0..20 {
+        queue::enqueue(&pool, &name, "gated", json!(null), Default::default()).await?;
+    }
+
+    let wait_for = async |status: &str, wanted: i64| {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let count: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM workflows WHERE queue_name = $1 AND status = $2",
+                )
+                .bind(&name)
+                .bind(status)
+                .fetch_one(&pool)
+                .await?;
+                if count == wanted {
+                    return anyhow::Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?
+    };
+    wait_for("RUNNING", 20).await?;
+    let stolen: Vec<Uuid> = sqlx::query_scalar(
+        "UPDATE workflows SET epoch = epoch + 1 WHERE id IN
+             (SELECT id FROM workflows WHERE queue_name = $1 LIMIT 7)
+         RETURNING id",
+    )
+    .bind(&name)
+    .fetch_all(&pool)
+    .await?;
+    gate.add_permits(20);
+    wait_for("SUCCESS", 13).await?;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let (steps, stolen_steps): (i64, i64) = sqlx::query_as(
+        "SELECT count(*), count(*) FILTER (WHERE w.id = ANY($2))
+         FROM steps s JOIN workflows w ON w.id = s.workflow_id WHERE w.queue_name = $1",
+    )
+    .bind(&name)
+    .bind(&stolen)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!((steps, stolen_steps), (13, 0));
+    wait_for("RUNNING", 7).await?;
     worker.abort();
     Ok(())
 }

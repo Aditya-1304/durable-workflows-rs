@@ -27,8 +27,9 @@ const PARALLEL: usize = 4;
 const WORKERS: usize = 3;
 const PAUSE: Duration = Duration::from_secs(3);
 const HITS: [u32; 3] = [1, 2, 3];
-const FAILPOINTS: [&str; 10] = [
+const FAILPOINTS: [&str; 11] = [
     "claim.after_commit",
+    "start.after_commit",
     "heartbeat.before",
     "step.before_run",
     "step.after_run_before_checkpoint",
@@ -43,13 +44,15 @@ const FAILPOINTS: [&str; 10] = [
 #[derive(Clone, Copy, Debug)]
 enum Scenario {
     Order,
+    Direct,
     Approval,
     Trip,
     Fanout,
 }
 
-const SCENARIOS: [Scenario; 4] = [
+const SCENARIOS: [Scenario; 5] = [
     Scenario::Order,
+    Scenario::Direct,
     Scenario::Approval,
     Scenario::Trip,
     Scenario::Fanout,
@@ -61,6 +64,7 @@ impl Scenario {
     fn name(self) -> &'static str {
         match self {
             Self::Order => "order",
+            Self::Direct => "direct",
             Self::Approval => "approval",
             Self::Trip => "trip",
             Self::Fanout => "fanout",
@@ -69,7 +73,7 @@ impl Scenario {
 
     fn service(self) -> Option<(&'static str, &'static str)> {
         match self {
-            Self::Order => Some(("fake-payments", "PAYMENTS_URL")),
+            Self::Order | Self::Direct => Some(("fake-payments", "PAYMENTS_URL")),
             Self::Trip | Self::Fanout => Some(("fake-travel", "TRAVEL_URL")),
             Self::Approval => None,
         }
@@ -77,8 +81,8 @@ impl Scenario {
 
     fn workflows(self) -> Vec<(&'static str, &'static str, Journal)> {
         match self {
-            Self::Order => vec![(
-                "order",
+            Self::Order | Self::Direct => vec![(
+                self.name(),
                 "SUCCESS",
                 &[
                     ("reserve_inventory", "step"),
@@ -161,6 +165,7 @@ struct Env {
     url: String,
     service: Option<(&'static str, String, Child)>,
     log: PathBuf,
+    start: Option<Uuid>,
 }
 
 impl Env {
@@ -174,11 +179,15 @@ impl Env {
             .env("DATABASE_URL", &self.url)
             .env_remove("FAILPOINTS")
             .env_remove("CRASH_AFTER")
+            .env_remove("START_ID")
             .stdout(log.try_clone()?)
             .stderr(log)
             .kill_on_drop(true);
         if let Some((variable, address, _)) = &self.service {
             command.env(variable, address);
+        }
+        if let Some(id) = self.start {
+            command.env("START_ID", id.to_string());
         }
         if let Some(failpoints) = failpoints {
             command.env("FAILPOINTS", failpoints);
@@ -320,7 +329,7 @@ impl Env {
         }
 
         match scenario {
-            Scenario::Order => {
+            Scenario::Order | Scenario::Direct => {
                 let stats = self.stats().await?;
                 ensure!(
                     stats["total_charges"] == 1 && stats["charges"][0]["completed"] == true,
@@ -416,12 +425,17 @@ async fn prepare(
         }
         None => None,
     };
+    let start = matches!(scenario, Scenario::Direct).then(Uuid::new_v4);
     let env = Env {
         pool,
         url,
         service,
         log,
+        start,
     };
+    if let Some(id) = start {
+        return Ok((env, id));
+    }
 
     let id = queue::enqueue(
         &env.pool,

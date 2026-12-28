@@ -41,13 +41,8 @@ impl WorkflowCtx {
         Ok(())
     }
 
-    async fn entry_at(&self, step_id: i32) -> anyhow::Result<Option<(String, String)>> {
-        let entry =
-            sqlx::query_as("SELECT name, kind FROM steps WHERE workflow_id = $1 AND step_id = $2")
-                .bind(self.workflow_id)
-                .bind(step_id)
-                .fetch_optional(&self.pool)
-                .await?;
-        Ok(entry)
+    async fn entry_at(&mut self, step_id: i32) -> anyhow::Result<Option<(String, String)>> {
+        let entry = self.journal().await?.get(&step_id);
+        Ok(entry.map(|e| (e.name.clone(), e.kind.clone())))
     }
 }

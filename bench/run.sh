@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 container="${PG_CONTAINER:-pg}"
 db="durable_bench_$$"
 runs="${RUNS:-5}"
+engines="${ENGINES:-durable}"
 rates="${RATES:-50 100 200 400 800}"
 step_counts="${STEP_COUNTS:-1 3 10}"
 out="bench/results/$(date -u +%Y%m%dT%H%M%SZ)"
@@ -18,7 +19,8 @@ mkdir -p "$out"
 
 {
   echo "commit: $(git rev-parse --short HEAD)$(git diff --quiet HEAD || echo ' with local changes')"
-  echo "poll_ms: ${POLL_MS:-100}"
+  echo "poll_ms: ${POLL_MS:-engine default}"
+  echo "dbos: $(cargo tree -p durable-bench --depth 1 --prefix none | sed -n 's/^dbos //p')"
   echo "os: $(uname -sr)"
   echo "cpu: $(lscpu | sed -n 's/^Model name: *//p') ($(nproc) threads)"
   echo "memory: $(free -h | awk '/^Mem:/ {print $2}')"
@@ -27,20 +29,22 @@ mkdir -p "$out"
     "SELECT name || ' = ' || current_setting(name) FROM unnest(ARRAY['fsync','synchronous_commit','shared_buffers','max_connections']) AS name"
 } >"$out/machine.txt"
 
-header="steps,rate,concurrency,pool,throughput,p50_ms,p99_ms,max_ms,step_p50_ms,step_p99_ms,step_max_ms"
+header="engine,steps,rate,concurrency,pool,throughput,p50_ms,p99_ms,max_ms,step_p50_ms,step_p99_ms,step_max_ms"
 echo "$header" >"$out/runs.csv"
 
 for steps in $step_counts; do
   for rate in $rates; do
     for _ in $(seq "$runs"); do
-      docker exec "$container" createdb -U postgres "$db"
-      if line="$(DATABASE_URL="postgres://postgres:pg@localhost:5432/$db" \
-        STEPS="$steps" RATE="$rate" "${CARGO_TARGET_DIR:-target}/release/durable-bench")"; then
-        echo "$line" | tee -a "$out/runs.csv"
-      else
-        echo "failed: steps=$steps rate=$rate" | tee -a "$out/failures.txt" >&2
-      fi
-      docker exec "$container" dropdb -U postgres --force "$db"
+      for engine in $engines; do
+        docker exec "$container" createdb -U postgres "$db"
+        if line="$(DATABASE_URL="postgres://postgres:pg@localhost:5432/$db" ENGINE="$engine" \
+          STEPS="$steps" RATE="$rate" "${CARGO_TARGET_DIR:-target}/release/durable-bench")"; then
+          echo "$line" | tee -a "$out/runs.csv"
+        else
+          echo "failed: engine=$engine steps=$steps rate=$rate" | tee -a "$out/failures.txt" >&2
+        fi
+        docker exec "$container" dropdb -U postgres --force "$db"
+      done
     done
   done
 done
@@ -50,9 +54,9 @@ done
   echo
   echo "| ${header//,/ | } |"
   echo "|$(sed 's/[^,]*/---/g; s/,/|/g' <<<"$header")|"
-  tail -n +2 "$out/runs.csv" | sort -t, -k1,1n -k2,2n -k7,7n | awk -F, '
+  tail -n +2 "$out/runs.csv" | sort -t, -k2,2n -k3,3n -k1,1 -k8,8n | awk -F, '
     function flush() { if (n) { line = rows[int((n + 1) / 2)]; gsub(",", " | ", line); print "| " line " |"; n = 0 } }
-    $1 FS $2 != key { flush(); key = $1 FS $2 }
+    $1 FS $2 FS $3 != key { flush(); key = $1 FS $2 FS $3 }
     { rows[++n] = $0 }
     END { flush() }'
 } >"$out/summary.md"

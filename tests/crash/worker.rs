@@ -3,10 +3,11 @@ use std::{sync::Arc, time::Duration};
 use durable::{
     ctx::WorkflowCtx,
     failpoint::FailScenario,
+    queue::EnqueueOptions,
     registry::Registry,
     retry::{StepOptions, permanent},
     saga::Saga,
-    worker::{self, WorkerConfig},
+    worker::{Worker, WorkerConfig},
 };
 use serde_json::{Value, json};
 
@@ -127,6 +128,7 @@ async fn main() -> anyhow::Result<()> {
 
     let mut registry = Registry::new();
     registry.register("order", |ctx, _: Value| Box::pin(order(ctx)));
+    registry.register("direct", |ctx, _: Value| Box::pin(order(ctx)));
     registry.register("approval", |ctx, _: Value| Box::pin(approval(ctx)));
     registry.register("trip", |ctx, _: Value| Box::pin(trip(ctx)));
     registry.register("leg", |ctx, _: Value| Box::pin(leg(ctx)));
@@ -136,5 +138,17 @@ async fn main() -> anyhow::Result<()> {
     config.lease = Duration::from_secs(2);
     config.heartbeat = Duration::from_millis(200);
     config.reap_every = Duration::from_millis(200);
-    worker::run(pool, Arc::new(registry), config, std::future::pending()).await
+    let worker = Worker::new(pool, Arc::new(registry), config)?;
+    let start = async {
+        if let Ok(id) = std::env::var("START_ID") {
+            let opts = EnqueueOptions {
+                id: Some(id.parse()?),
+                ..Default::default()
+            };
+            worker.start("direct", Value::Null, opts).await?;
+        }
+        anyhow::Ok(())
+    };
+    tokio::try_join!(worker.run(std::future::pending()), start)?;
+    Ok(())
 }

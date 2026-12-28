@@ -22,6 +22,7 @@ Compiled in only with `--features failpoints` and set through `FAILPOINTS`. For 
 | Failpoint | State after a crash here |
 |-----------|--------------------------|
 | `claim.after_commit` | Workflow owned, nothing run |
+| `start.after_commit` | Started directly and owned, nothing run |
 | `heartbeat.before` | Lease no longer renewed |
 | `step.before_run` | No entry, no effect |
 | `step.after_run_before_checkpoint` | Effect done, no entry |

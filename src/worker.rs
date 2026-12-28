@@ -4,14 +4,23 @@ use std::{
     time::Duration,
 };
 
+use serde_json::Value;
 use sqlx::PgPool;
 use tokio::{
-    sync::{Notify, Semaphore},
+    sync::{Notify, Semaphore, oneshot},
     task::JoinSet,
 };
 use uuid::Uuid;
 
-use crate::{executor, failpoint::crash_point, notify, queue, registry::Registry, version};
+use crate::{
+    batch::Batcher,
+    executor,
+    failpoint::crash_point,
+    notify,
+    queue::{self, Claimed, EnqueueOptions},
+    registry::Registry,
+    version,
+};
 
 #[derive(Debug, Clone)]
 pub struct WorkerConfig {
@@ -67,122 +76,259 @@ impl Drop for Tracked {
     }
 }
 
+type Tasks = Mutex<Option<(Batcher, JoinSet<()>)>>;
+
+struct Inner {
+    pool: PgPool,
+    registry: Arc<Registry>,
+    config: WorkerConfig,
+    slots: Arc<Semaphore>,
+    running: Running,
+    tasks: Tasks,
+}
+
+#[derive(Clone)]
+pub struct Worker(Arc<Inner>);
+
+struct Accepting<'a>(&'a Tasks);
+
+impl Drop for Accepting<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().take();
+    }
+}
+
 pub async fn run(
     pool: PgPool,
     registry: Arc<Registry>,
     config: WorkerConfig,
     shutdown: impl Future<Output = ()>,
 ) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        config.heartbeat < config.lease,
-        "heartbeat must be shorter than the lease"
-    );
-    anyhow::ensure!(
-        !config.poll_min.is_zero() && config.poll_min <= config.poll_max,
-        "poll_min must be positive and no longer than poll_max"
-    );
+    Worker::new(pool, registry, config)?.run(shutdown).await
+}
 
-    let slots = Arc::new(Semaphore::new(config.concurrency));
-    let running: Running = Arc::default();
-    let mut tasks = JoinSet::new();
-    let mut idle = config.poll_min;
-
-    let mut background = JoinSet::new();
-    background.spawn(heartbeat_loop(
-        pool.clone(),
-        config.clone(),
-        running.clone(),
-    ));
-    background.spawn(reaper_loop(
-        pool.clone(),
-        config.app_version.clone(),
-        config.reap_every,
-    ));
-
-    let bell = Arc::new(Notify::new());
-    background.spawn(notify::listen(
-        pool.clone(),
-        config.queue.clone(),
-        bell.clone(),
-    ));
-
-    tokio::pin!(shutdown);
-
-    loop {
-        while tasks.try_join_next().is_some() {}
-
-        tokio::select! {
-            biased;
-            _ = &mut shutdown => break,
-            permit = slots.acquire() => drop(permit?),
+async fn execute(pool: PgPool, registry: Arc<Registry>, batcher: Batcher, work: Claimed) {
+    let (id, epoch) = (work.id, work.epoch);
+    if let Err(e) = executor::run_claimed(&pool, &registry, Some(batcher), work).await {
+        tracing::warn!(workflow_id = %id, "releasing workflow: {e:#}");
+        if let Err(e) = queue::release(&pool, id, epoch).await {
+            tracing::error!(workflow_id = %id, "release failed: {e:#}");
         }
-        let free = slots.available_permits() as i64;
+    }
+}
 
-        let claimed = queue::claim(
-            &pool,
-            &config.executor_id,
-            &config.queue,
-            free,
-            config.lease,
-            &config.app_version,
-        )
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!("claim failed: {e:#}");
-            Vec::new()
+impl Worker {
+    pub fn new(
+        pool: PgPool,
+        registry: Arc<Registry>,
+        config: WorkerConfig,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            config.heartbeat < config.lease,
+            "heartbeat must be shorter than the lease"
+        );
+        anyhow::ensure!(
+            !config.poll_min.is_zero() && config.poll_min <= config.poll_max,
+            "poll_min must be positive and no longer than poll_max"
+        );
+        Ok(Self(Arc::new(Inner {
+            pool,
+            registry,
+            slots: Arc::new(Semaphore::new(config.concurrency)),
+            config,
+            running: Running::default(),
+            tasks: Tasks::default(),
+        })))
+    }
+
+    pub async fn start(
+        &self,
+        name: &str,
+        input: Value,
+        opts: EnqueueOptions,
+    ) -> anyhow::Result<Uuid> {
+        let Inner { pool, config, .. } = &*self.0;
+        let id = opts.id.unwrap_or_else(Uuid::new_v4);
+        let app_version = opts
+            .app_version
+            .unwrap_or_else(|| config.app_version.clone());
+
+        if app_version == config.app_version
+            && self.0.registry.get(name).is_some()
+            && let Some(saved) = self.start_here(id, name, &input, opts.priority)
+        {
+            saved.await??;
+            return Ok(id);
+        }
+
+        let opts = EnqueueOptions {
+            id: Some(id),
+            priority: opts.priority,
+            app_version: Some(app_version),
+        };
+        queue::enqueue(pool, &config.queue, name, input, opts).await
+    }
+
+    fn start_here(
+        &self,
+        id: Uuid,
+        name: &str,
+        input: &Value,
+        priority: i32,
+    ) -> Option<oneshot::Receiver<anyhow::Result<()>>> {
+        let inner = &self.0;
+        let mut tasks = inner.tasks.lock().unwrap();
+        let (batcher, tasks) = tasks.as_mut()?;
+        let batcher = batcher.clone();
+        while tasks.try_join_next().is_some() {}
+        let permit = inner.slots.clone().try_acquire_owned().ok()?;
+
+        let (saved, receiver) = oneshot::channel();
+        let (pool, registry) = (inner.pool.clone(), inner.registry.clone());
+        let (config, running) = (inner.config.clone(), inner.running.clone());
+        let work = Claimed {
+            id,
+            name: name.to_string(),
+            input: input.clone(),
+            epoch: executor::FIRST_EPOCH,
+            parent_id: None,
+        };
+
+        tasks.spawn(async move {
+            let _permit = permit;
+            let inserted = queue::insert_running(
+                &pool,
+                id,
+                &work.name,
+                &work.input,
+                priority,
+                &config.queue,
+                &config.executor_id,
+                config.lease,
+                &config.app_version,
+            )
+            .await;
+            let is_new = matches!(inserted, Ok(true));
+            let _tracked = is_new.then(|| Tracked::new(&running, (id, work.epoch)));
+            let _ = saved.send(inserted.map(drop));
+            if is_new {
+                execute(pool, registry, batcher, work).await;
+            }
         });
+        Some(receiver)
+    }
 
-        if claimed.is_empty() {
+    pub async fn run(&self, shutdown: impl Future<Output = ()>) -> anyhow::Result<()> {
+        let Inner {
+            pool,
+            registry,
+            config,
+            slots,
+            running,
+            tasks,
+        } = &*self.0;
+        let mut background = JoinSet::new();
+        {
+            let mut tasks = tasks.lock().unwrap();
+            anyhow::ensure!(tasks.is_none(), "this worker is already running");
+            *tasks = Some((Batcher::spawn(pool, &mut background), JoinSet::new()));
+        }
+        let _accepting = Accepting(tasks);
+        let mut idle = config.poll_min;
+
+        background.spawn(heartbeat_loop(
+            pool.clone(),
+            config.clone(),
+            running.clone(),
+        ));
+        background.spawn(reaper_loop(
+            pool.clone(),
+            config.app_version.clone(),
+            config.reap_every,
+        ));
+
+        let bell = Arc::new(Notify::new());
+        background.spawn(notify::listen(
+            pool.clone(),
+            config.queue.clone(),
+            bell.clone(),
+        ));
+
+        tokio::pin!(shutdown);
+
+        loop {
             tokio::select! {
                 biased;
                 _ = &mut shutdown => break,
-                _ = bell.notified() => idle = config.poll_min,
-                _ = tokio::time::sleep(rand::random_range(idle / 2..=idle)) => {
-                    idle = (idle * 2).min(config.poll_max);
-                }
+                permit = slots.acquire() => drop(permit?),
             }
-            continue;
-        }
-        idle = config.poll_min;
+            let free = slots.available_permits().max(1) as i64;
 
-        for work in claimed {
-            let permit = slots.clone().acquire_owned().await?;
-            let tracked = Tracked::new(&running, (work.id, work.epoch));
-            let pool = pool.clone();
-            let registry = registry.clone();
+            let claimed = queue::claim(
+                pool,
+                &config.executor_id,
+                &config.queue,
+                free,
+                config.lease,
+                &config.app_version,
+            )
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!("claim failed: {e:#}");
+                Vec::new()
+            });
 
-            tasks.spawn(async move {
-                let _permit = permit;
-                let _tracked = tracked;
-
-                let result = executor::run_workflow(
-                    &pool, &registry, work.id, &work.name, work.input, work.epoch,
-                )
-                .await;
-
-                if let Err(e) = result {
-                    tracing::warn!(workflow_id = %work.id, "releasing workflow: {e:#}");
-                    if let Err(e) = queue::release(&pool, work.id, work.epoch).await {
-                        tracing::error!(workflow_id = %work.id, "release failed: {e:#}");
+            if claimed.is_empty() {
+                tokio::select! {
+                    biased;
+                    _ = &mut shutdown => break,
+                    _ = bell.notified() => idle = config.poll_min,
+                    _ = tokio::time::sleep(rand::random_range(idle / 2..=idle)) => {
+                        idle = (idle * 2).min(config.poll_max);
                     }
                 }
-            });
+                continue;
+            }
+            idle = config.poll_min;
+
+            let mut tasks = tasks.lock().unwrap();
+            let Some((batcher, tasks)) = tasks.as_mut() else {
+                break;
+            };
+            while tasks.try_join_next().is_some() {}
+            for work in claimed {
+                let permit = slots.clone().try_acquire_owned();
+                let slots = slots.clone();
+                let tracked = Tracked::new(running, (work.id, work.epoch));
+                let (pool, registry) = (pool.clone(), registry.clone());
+                let batcher = batcher.clone();
+                tasks.spawn(async move {
+                    let _tracked = tracked;
+                    let _permit = match permit {
+                        Ok(permit) => Ok(permit),
+                        Err(_) => slots.acquire_owned().await,
+                    };
+                    execute(pool, registry, batcher, work).await;
+                });
+            }
         }
-    }
 
-    tracing::info!(running = tasks.len(), "shutting down");
-    let drain = async { while tasks.join_next().await.is_some() {} };
-    if tokio::time::timeout(config.shutdown_timeout, drain)
-        .await
-        .is_err()
-    {
-        tasks.shutdown().await;
-    }
-    background.shutdown().await;
+        let running = tasks.lock().unwrap().take();
+        let mut tasks = running.map(|(_, tasks)| tasks).unwrap_or_default();
+        tracing::info!(running = tasks.len(), "shutting down");
+        let drain = async { while tasks.join_next().await.is_some() {} };
+        if tokio::time::timeout(config.shutdown_timeout, drain)
+            .await
+            .is_err()
+        {
+            tasks.shutdown().await;
+        }
+        background.shutdown().await;
 
-    let released = queue::release_owned(&pool, &config.executor_id).await?;
-    tracing::info!(released, "shutdown complete");
-    Ok(())
+        let released = queue::release_owned(pool, &config.executor_id).await?;
+        tracing::info!(released, "shutdown complete");
+        Ok(())
+    }
 }
 
 async fn heartbeat_loop(pool: PgPool, config: WorkerConfig, running: Running) {

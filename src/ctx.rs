@@ -1,3 +1,4 @@
+use crate::batch::{Batcher, StepWrite};
 use crate::error::Error;
 use crate::failpoint::{crash_point, stamp_epoch};
 use crate::registry::BoxFut;
@@ -5,10 +6,20 @@ use crate::retry::{StepOptions, is_permanent};
 use chrono::{DateTime, Utc};
 use serde::{Serialize, de::DeserializeOwned};
 use sqlx::{PgConnection, PgExecutor, PgPool};
-use std::time::Duration;
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use uuid::Uuid;
 
 const SUSPEND_AFTER: Duration = Duration::from_secs(5);
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct Entry {
+    step_id: i32,
+    pub(crate) name: String,
+    pub(crate) kind: String,
+    output: Option<serde_json::Value>,
+    error: Option<String>,
+    attempts: i32,
+}
 
 pub struct WorkflowCtx {
     pub(crate) pool: PgPool,
@@ -16,6 +27,8 @@ pub struct WorkflowCtx {
     epoch: i64,
     pub(crate) next_step: i32,
     pub(crate) replay_only: bool,
+    journal: Option<HashMap<i32, Entry>>,
+    pub(crate) batcher: Option<Batcher>,
 }
 
 impl WorkflowCtx {
@@ -26,7 +39,28 @@ impl WorkflowCtx {
             epoch,
             next_step: 0,
             replay_only: false,
+            journal: None,
+            batcher: None,
         }
+    }
+
+    pub(crate) fn without_journal(mut self) -> Self {
+        self.journal = Some(HashMap::new());
+        self
+    }
+
+    pub(crate) async fn journal(&mut self) -> anyhow::Result<&mut HashMap<i32, Entry>> {
+        if self.journal.is_none() {
+            let entries: Vec<Entry> = sqlx::query_as(
+                "SELECT step_id, name, kind, output, error, attempts
+                 FROM steps WHERE workflow_id = $1",
+            )
+            .bind(self.workflow_id)
+            .fetch_all(&self.pool)
+            .await?;
+            self.journal = Some(entries.into_iter().map(|e| (e.step_id, e)).collect());
+        }
+        Ok(self.journal.get_or_insert_default())
     }
 
     pub fn replay_only(mut self) -> Self {
@@ -214,8 +248,26 @@ impl WorkflowCtx {
         error: Option<&str>,
         attempts: i32,
     ) -> anyhow::Result<()> {
-        self.checkpoint(&self.pool, step_id, name, kind, output, error, attempts)
-            .await?;
+        let batched = match &self.batcher {
+            Some(batcher) => {
+                let write = Arc::new(StepWrite {
+                    workflow_id: self.workflow_id,
+                    epoch: self.epoch,
+                    step_id,
+                    name: name.to_string(),
+                    kind: kind.to_string(),
+                    output: output.clone(),
+                    error: error.map(str::to_string),
+                    attempts,
+                });
+                batcher.step(&write).await
+            }
+            None => false,
+        };
+        if !batched {
+            self.checkpoint(&self.pool, step_id, name, kind, output, error, attempts)
+                .await?;
+        }
         crash_point!("checkpoint.after_commit_before_return");
         Ok(())
     }
@@ -233,10 +285,11 @@ impl WorkflowCtx {
     ) -> anyhow::Result<bool> {
         let (owned, saved): (bool, bool) = sqlx::query_as(
             "WITH owner AS (
-                 UPDATE workflows SET updated_at = now()
-                 WHERE id = $1 AND epoch = $2 AND status = 'RUNNING'
-                 RETURNING id,
+                 SELECT id,
                      CASE WHEN $8 THEN set_config('durable.writer_epoch', $2::text, true) END
+                 FROM workflows
+                 WHERE id = $1 AND epoch = $2 AND status = 'RUNNING'
+                 FOR NO KEY UPDATE
              ), saved AS (
                  INSERT INTO steps (workflow_id, step_id, name, kind, output, error, attempts)
                  SELECT id, $3, $4, $5, $6, $7, $9 FROM owner
@@ -285,8 +338,9 @@ impl WorkflowCtx {
     pub(crate) async fn fence(&self, conn: &mut PgConnection) -> anyhow::Result<()> {
         stamp_epoch(conn, self.epoch).await?;
         let result = sqlx::query(
-            "UPDATE workflows SET updated_at = now()
-             WHERE id = $1 AND epoch = $2 AND status = 'RUNNING'",
+            "SELECT 1 FROM workflows
+             WHERE id = $1 AND epoch = $2 AND status = 'RUNNING'
+             FOR NO KEY UPDATE",
         )
         .bind(self.workflow_id)
         .bind(self.epoch)
@@ -340,8 +394,8 @@ impl WorkflowCtx {
         self.next_step += 1;
 
         let saved: Option<DateTime<Utc>> = self.saved_result(step_id, name, kind).await?;
-        let wake_at = match saved {
-            Some(wake_at) => wake_at,
+        let (wake_at, remaining) = match saved {
+            Some(wake_at) => (wake_at, None),
             None => {
                 if self.replay_only {
                     return Err(Error::ReplayEnd { step_id }.into());
@@ -355,26 +409,35 @@ impl WorkflowCtx {
                 self.save_step(step_id, name, kind, Some(output), None, 1)
                     .await?;
                 crash_point!("sleep.after_record_before_suspend");
-                wake_at
+                (wake_at, Some(duration))
             }
         };
 
         if self.replay_only {
             return Ok(());
         }
-        self.wait_until(wake_at, "sleep").await
+        let remaining = match remaining {
+            Some(remaining) => remaining,
+            None => self.time_until(wake_at).await?,
+        };
+        self.wait_until(wake_at, remaining, "sleep").await
     }
 
-    async fn wait_until(&self, wake_at: DateTime<Utc>, reason: &str) -> anyhow::Result<()> {
+    async fn time_until(&self, wake_at: DateTime<Utc>) -> anyhow::Result<Duration> {
         let remaining: f64 = sqlx::query_scalar("SELECT EXTRACT(EPOCH FROM ($1 - now()))::float8")
             .bind(wake_at)
             .fetch_one(&self.pool)
             .await?;
 
-        if remaining <= 0.0 {
-            return Ok(());
-        }
-        let remaining = Duration::from_secs_f64(remaining);
+        Ok(Duration::from_secs_f64(remaining.max(0.0)))
+    }
+
+    async fn wait_until(
+        &self,
+        wake_at: DateTime<Utc>,
+        remaining: Duration,
+        reason: &str,
+    ) -> anyhow::Result<()> {
         if remaining <= SUSPEND_AFTER {
             tokio::time::sleep(remaining).await;
             return Ok(());
@@ -563,50 +626,35 @@ impl WorkflowCtx {
     }
 
     pub(crate) async fn saved_result<T: DeserializeOwned>(
-        &self,
+        &mut self,
         step_id: i32,
         name: &str,
         kind: &str,
     ) -> anyhow::Result<Option<T>> {
-        let saved: Option<(
-            String,
-            String,
-            Option<serde_json::Value>,
-            Option<String>,
-            i32,
-        )> = sqlx::query_as(
-            "SELECT name, kind, output, error, attempts
-                 FROM steps WHERE workflow_id = $1 AND step_id = $2",
-        )
-        .bind(self.workflow_id)
-        .bind(step_id)
-        .fetch_optional(&self.pool)
-        .await?;
-
-        if let Some((saved_name, saved_kind, output, error, attempts)) = saved {
-            if saved_name != name || saved_kind != kind {
-                return Err(Error::NonDeterminism {
-                    workflow_id: self.workflow_id,
-                    step_id,
-                    expected: saved_name,
-                    expected_kind: saved_kind,
-                    got: name.to_string(),
-                    got_kind: kind.to_string(),
-                }
-                .into());
+        let Some(entry) = self.journal().await?.remove(&step_id) else {
+            return Ok(None);
+        };
+        if entry.name != name || entry.kind != kind {
+            return Err(Error::NonDeterminism {
+                workflow_id: self.workflow_id,
+                step_id,
+                expected: entry.name,
+                expected_kind: entry.kind,
+                got: name.to_string(),
+                got_kind: kind.to_string(),
             }
-            if let Some(message) = error {
-                return Err(Error::StepFailed {
-                    step_id,
-                    name: name.to_string(),
-                    attempts,
-                    message,
-                }
-                .into());
-            }
-            let output = output.unwrap_or(serde_json::Value::Null);
-            return Ok(Some(serde_json::from_value(output)?));
+            .into());
         }
-        Ok(None)
+        if let Some(message) = entry.error {
+            return Err(Error::StepFailed {
+                step_id,
+                name: name.to_string(),
+                attempts: entry.attempts,
+                message,
+            }
+            .into());
+        }
+        let output = entry.output.unwrap_or(serde_json::Value::Null);
+        Ok(Some(serde_json::from_value(output)?))
     }
 }
