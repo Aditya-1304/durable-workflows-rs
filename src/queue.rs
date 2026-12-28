@@ -1,10 +1,10 @@
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::{child, failpoint::crash_point, version};
+use crate::{child, failpoint::crash_point, notify, version};
 
 #[derive(Debug, Clone, Default)]
 pub struct EnqueueOptions {
@@ -22,7 +22,7 @@ pub async fn enqueue(
 ) -> anyhow::Result<Uuid> {
     let id = opts.id.unwrap_or_else(Uuid::new_v4);
 
-    sqlx::query(
+    let inserted = sqlx::query(
         "INSERT INTO workflows (id, name, input, status, queue_name, priority, app_version)
          VALUES ($1, $2, $3, 'ENQUEUED', $4, $5, $6)
          ON CONFLICT (id) DO NOTHING",
@@ -34,8 +34,12 @@ pub async fn enqueue(
     .bind(opts.priority)
     .bind(opts.app_version.as_deref().unwrap_or(version::DEFAULT))
     .execute(pool)
-    .await?;
+    .await?
+    .rows_affected();
 
+    if inserted == 1 {
+        notify::wake(pool, queue.to_string()).await;
+    }
     Ok(id)
 }
 
@@ -122,27 +126,37 @@ pub async fn heartbeat(
 }
 
 pub async fn reap(pool: &PgPool, app_version: &str) -> anyhow::Result<u64> {
-    let result = sqlx::query(
+    let queues: Vec<String> = sqlx::query_scalar(
         "UPDATE workflows
          SET status = 'ENQUEUED', executor_id = NULL, lease_expires_at = NULL, updated_at = now()
-         WHERE status = 'RUNNING' AND lease_expires_at < now() AND app_version = $1",
+         WHERE status = 'RUNNING' AND lease_expires_at < now() AND app_version = $1
+         RETURNING queue_name",
     )
     .bind(app_version)
-    .execute(pool)
+    .fetch_all(pool)
     .await?;
-    Ok(result.rows_affected())
+    let released = queues.len() as u64;
+    for queue in BTreeSet::from_iter(queues) {
+        notify::wake(pool, queue).await;
+    }
+    Ok(released)
 }
 
 pub async fn release_owned(pool: &PgPool, executor_id: &str) -> anyhow::Result<u64> {
-    let result = sqlx::query(
+    let queues: Vec<String> = sqlx::query_scalar(
         "UPDATE workflows
          SET status = 'ENQUEUED', executor_id = NULL, lease_expires_at = NULL, updated_at = now()
-         WHERE status = 'RUNNING' AND executor_id = $1",
+         WHERE status = 'RUNNING' AND executor_id = $1
+         RETURNING queue_name",
     )
     .bind(executor_id)
-    .execute(pool)
+    .fetch_all(pool)
     .await?;
-    Ok(result.rows_affected())
+    let released = queues.len() as u64;
+    for queue in BTreeSet::from_iter(queues) {
+        notify::wake(pool, queue).await;
+    }
+    Ok(released)
 }
 
 pub async fn cancel(pool: &PgPool, id: Uuid) -> anyhow::Result<bool> {
@@ -162,11 +176,18 @@ pub async fn cancel(pool: &PgPool, id: Uuid) -> anyhow::Result<bool> {
     let Some(parent_id) = cancelled else {
         return Ok(false);
     };
-    if let Some(parent_id) = parent_id {
-        child::notify_parent(&mut tx, parent_id, id, None, Some("cancelled".to_string())).await?;
-    }
+    let woken = match parent_id {
+        Some(parent_id) => {
+            let error = Some("cancelled".to_string());
+            child::notify_parent(&mut tx, parent_id, id, None, error).await?
+        }
+        None => None,
+    };
 
     tx.commit().await?;
+    if let Some(queue) = woken {
+        notify::wake(pool, queue).await;
+    }
     Ok(true)
 }
 
@@ -214,15 +235,16 @@ pub async fn fork(
 
     let id = Uuid::new_v4();
 
-    sqlx::query(
+    let queue: String = sqlx::query_scalar(
         "INSERT INTO workflows (id, name, input, status, queue_name, priority, app_version)
          SELECT $1, name, input, 'ENQUEUED', queue_name, priority, $3
-         FROM workflows WHERE id = $2",
+         FROM workflows WHERE id = $2
+         RETURNING queue_name",
     )
     .bind(id)
     .bind(source)
     .bind(app_version)
-    .execute(&mut *tx)
+    .fetch_one(&mut *tx)
     .await?;
 
     sqlx::query(
@@ -250,5 +272,6 @@ pub async fn fork(
     .await?;
 
     tx.commit().await?;
+    notify::wake(pool, queue).await;
     Ok(id)
 }

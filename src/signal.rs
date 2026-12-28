@@ -5,6 +5,13 @@ use std::time::Duration;
 use tokio::time::Instant;
 use uuid::Uuid;
 
+use crate::notify;
+
+pub(crate) struct Delivery {
+    pub inserted: bool,
+    pub woken_queue: Option<String>,
+}
+
 pub async fn send(
     pool: &PgPool,
     workflow_id: Uuid,
@@ -13,9 +20,12 @@ pub async fn send(
     message_id: &str,
 ) -> anyhow::Result<bool> {
     let mut tx = pool.begin().await?;
-    let inserted = deliver(&mut tx, workflow_id, topic, payload, message_id).await?;
+    let delivery = deliver(&mut tx, workflow_id, topic, payload, message_id).await?;
     tx.commit().await?;
-    Ok(inserted)
+    if let Some(queue) = delivery.woken_queue {
+        notify::wake(pool, queue).await;
+    }
+    Ok(delivery.inserted)
 }
 
 pub(crate) async fn deliver(
@@ -24,7 +34,7 @@ pub(crate) async fn deliver(
     topic: &str,
     payload: Value,
     message_id: &str,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Delivery> {
     let found: Option<Uuid> =
         sqlx::query_scalar("SELECT id FROM workflows WHERE id = $1 FOR UPDATE")
             .bind(workflow_id)
@@ -46,18 +56,24 @@ pub(crate) async fn deliver(
     .rows_affected()
         == 1;
 
-    if inserted {
-        sqlx::query(
+    let woken_queue = if inserted {
+        sqlx::query_scalar(
             "UPDATE workflows SET not_before = now(), updated_at = now()
-             WHERE id = $1 AND status = 'ENQUEUED' AND wait_reason = 'recv:' || $2",
+             WHERE id = $1 AND status = 'ENQUEUED' AND wait_reason = 'recv:' || $2
+             RETURNING queue_name",
         )
         .bind(workflow_id)
         .bind(topic)
-        .execute(&mut *conn)
-        .await?;
-    }
+        .fetch_optional(&mut *conn)
+        .await?
+    } else {
+        None
+    };
 
-    Ok(inserted)
+    Ok(Delivery {
+        inserted,
+        woken_queue,
+    })
 }
 
 pub async fn get_event<T: DeserializeOwned>(

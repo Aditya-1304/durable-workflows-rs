@@ -7,6 +7,7 @@ use crate::{
     child,
     ctx::WorkflowCtx,
     failpoint::{crash_point, stamp_epoch},
+    notify,
     registry::Registry,
     version,
 };
@@ -100,10 +101,16 @@ async fn finish(
     match updated {
         None => tracing::warn!(workflow_id = %id, epoch, "fenced: final status discarded"),
         Some(parent_id) => {
-            if let Some(parent_id) = parent_id {
-                child::notify_parent(&mut tx, parent_id, id, output, error).await?;
-            }
+            let woken = match parent_id {
+                Some(parent_id) => {
+                    child::notify_parent(&mut tx, parent_id, id, output, error).await?
+                }
+                None => None,
+            };
             tx.commit().await?;
+            if let Some(queue) = woken {
+                notify::wake(pool, queue).await;
+            }
         }
     }
     Ok(())

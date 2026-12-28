@@ -18,6 +18,7 @@ mkdir -p "$out"
 
 {
   echo "commit: $(git rev-parse --short HEAD)$(git diff --quiet HEAD || echo ' with local changes')"
+  echo "poll_ms: ${POLL_MS:-100}"
   echo "os: $(uname -sr)"
   echo "cpu: $(lscpu | sed -n 's/^Model name: *//p') ($(nproc) threads)"
   echo "memory: $(free -h | awk '/^Mem:/ {print $2}')"

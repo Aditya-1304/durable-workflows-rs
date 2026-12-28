@@ -5,13 +5,13 @@ use std::{
 };
 
 use sqlx::PgPool;
-use tokio::{sync::Semaphore, task::JoinSet};
+use tokio::{
+    sync::{Notify, Semaphore},
+    task::JoinSet,
+};
 use uuid::Uuid;
 
-use crate::{executor, failpoint::crash_point, queue, registry::Registry, version};
-
-const MIN_IDLE: Duration = Duration::from_millis(100);
-const MAX_IDLE: Duration = Duration::from_secs(2);
+use crate::{executor, failpoint::crash_point, notify, queue, registry::Registry, version};
 
 #[derive(Debug, Clone)]
 pub struct WorkerConfig {
@@ -19,6 +19,8 @@ pub struct WorkerConfig {
     pub queue: String,
     pub app_version: String,
     pub concurrency: usize,
+    pub poll_min: Duration,
+    pub poll_max: Duration,
     pub lease: Duration,
     pub heartbeat: Duration,
     pub reap_every: Duration,
@@ -32,6 +34,8 @@ impl WorkerConfig {
             queue: queue.into(),
             app_version: version::DEFAULT.to_string(),
             concurrency: 10,
+            poll_min: Duration::from_millis(100),
+            poll_max: Duration::from_secs(2),
             lease: Duration::from_secs(30),
             heartbeat: Duration::from_secs(10),
             reap_every: Duration::from_secs(15),
@@ -73,11 +77,15 @@ pub async fn run(
         config.heartbeat < config.lease,
         "heartbeat must be shorter than the lease"
     );
+    anyhow::ensure!(
+        !config.poll_min.is_zero() && config.poll_min <= config.poll_max,
+        "poll_min must be positive and no longer than poll_max"
+    );
 
     let slots = Arc::new(Semaphore::new(config.concurrency));
     let running: Running = Arc::default();
     let mut tasks = JoinSet::new();
-    let mut idle = MIN_IDLE;
+    let mut idle = config.poll_min;
 
     let mut background = JoinSet::new();
     background.spawn(heartbeat_loop(
@@ -89,6 +97,13 @@ pub async fn run(
         pool.clone(),
         config.app_version.clone(),
         config.reap_every,
+    ));
+
+    let bell = Arc::new(Notify::new());
+    background.spawn(notify::listen(
+        pool.clone(),
+        config.queue.clone(),
+        bell.clone(),
     ));
 
     tokio::pin!(shutdown);
@@ -121,12 +136,14 @@ pub async fn run(
             tokio::select! {
                 biased;
                 _ = &mut shutdown => break,
-                _ = tokio::time::sleep(rand::random_range(idle / 2..=idle)) => {}
+                _ = bell.notified() => idle = config.poll_min,
+                _ = tokio::time::sleep(rand::random_range(idle / 2..=idle)) => {
+                    idle = (idle * 2).min(config.poll_max);
+                }
             }
-            idle = (idle * 2).min(MAX_IDLE);
             continue;
         }
-        idle = MIN_IDLE;
+        idle = config.poll_min;
 
         for work in claimed {
             let permit = slots.clone().acquire_owned().await?;

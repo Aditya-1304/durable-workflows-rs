@@ -29,9 +29,19 @@ Heartbeats extend the lease. When a lease expires, a reaper returns the workflow
 | Setting | Default |
 |---------|---------|
 | Concurrency | 10 workflows |
+| Poll interval | 100 ms, backing off to 2 s while the queue is empty |
+| Connections | 10 per pool, plus one per worker for notifications |
 | Lease | 30 s |
 | Heartbeat | 10 s |
 | Reaper interval | 15 s |
+
+Set the pool size with `durable::connect_with`. Steps wait for a free connection, so busy workers benefit from a larger pool, within Postgres's `max_connections`.
+
+## Wake-ups
+
+New work sends a `NOTIFY` that wakes idle workers. Notifications are batched per process, because Postgres serializes commits that carry one. They are only a hint: workers also poll, so a lost notification delays work but never loses it. Sleeps that end are found by polling.
+
+`LISTEN` needs a session connection, so workers fall back to polling behind a transaction-mode pooler.
 
 ## Waiting
 

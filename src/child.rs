@@ -5,7 +5,7 @@ use serde_json::Value;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use crate::{ctx::WorkflowCtx, error::Error, failpoint::crash_point, signal};
+use crate::{ctx::WorkflowCtx, error::Error, failpoint::crash_point, notify, signal};
 
 const WAIT_FOREVER: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
 
@@ -48,14 +48,15 @@ pub(crate) async fn notify_parent(
     child: Uuid,
     output: Option<Value>,
     error: Option<String>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<String>> {
     let outcome = match error {
         Some(message) => Outcome::Failure(message),
         None => Outcome::Success(output.unwrap_or(Value::Null)),
     };
     let topic = done_topic(child);
-    signal::deliver(conn, parent, &topic, serde_json::to_value(outcome)?, &topic).await?;
-    Ok(())
+    let delivery =
+        signal::deliver(conn, parent, &topic, serde_json::to_value(outcome)?, &topic).await?;
+    Ok(delivery.woken_queue)
 }
 
 impl WorkflowCtx {
@@ -79,36 +80,31 @@ impl WorkflowCtx {
         let input = serde_json::to_value(input)?;
 
         let mut tx = self.pool.begin().await?;
-        self.fence(&mut tx).await?;
-
-        sqlx::query(
+        let queue: Option<String> = sqlx::query_scalar(
             "INSERT INTO workflows (id, name, input, status, queue_name, priority, parent_id, app_version)
              SELECT $1, $2, $3, 'ENQUEUED', queue_name, priority, id, app_version
              FROM workflows WHERE id = $4
-             ON CONFLICT (id) DO NOTHING",
+             ON CONFLICT (id) DO NOTHING
+             RETURNING queue_name",
         )
         .bind(id)
         .bind(name)
         .bind(input)
         .bind(self.workflow_id)
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
 
         crash_point!("child.after_insert_before_record");
 
-        sqlx::query(
-            "INSERT INTO steps (workflow_id, step_id, name, kind, output)
-             VALUES ($1, $2, $3, 'child', $4)",
-        )
-        .bind(self.workflow_id)
-        .bind(step_id)
-        .bind(&step_name)
-        .bind(serde_json::to_value(id)?)
-        .execute(&mut *tx)
-        .await?;
+        let output = serde_json::to_value(id)?;
+        self.checkpoint_in(&mut tx, step_id, &step_name, "child", Some(output))
+            .await?;
 
         tx.commit().await?;
         crash_point!("checkpoint.after_commit_before_return");
+        if let Some(queue) = queue {
+            notify::wake(&self.pool, queue).await;
+        }
         Ok(ChildHandle { id })
     }
 }

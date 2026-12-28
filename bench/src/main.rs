@@ -12,7 +12,7 @@ use durable::{
 };
 use hdrhistogram::Histogram;
 use serde_json::{Value, json};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::postgres::PgPoolOptions;
 use tokio::{sync::oneshot, task::JoinSet, time::MissedTickBehavior};
 
 const DRAIN: Duration = Duration::from_secs(120);
@@ -44,13 +44,6 @@ async fn noop(ctx: &mut WorkflowCtx, input: Value, steps: Latencies) -> anyhow::
     Ok(())
 }
 
-async fn connect(url: &str, size: u32) -> anyhow::Result<PgPool> {
-    Ok(PgPoolOptions::new()
-        .max_connections(size)
-        .connect(url)
-        .await?)
-}
-
 fn millis(histogram: &Histogram<u64>, quantile: f64) -> f64 {
     histogram.value_at_quantile(quantile) as f64 / 1000.0
 }
@@ -64,11 +57,18 @@ async fn main() -> anyhow::Result<()> {
     let steps: u32 = setting("STEPS", 3)?;
     let concurrency: usize = setting("CONCURRENCY", 100)?;
     let pool_size: u32 = setting("POOL", 16)?;
-    anyhow::ensure!(rate > 0 && seconds > 0, "RATE and DURATION must be positive");
+    let poll_ms: u64 = setting("POLL_MS", 100)?;
+    anyhow::ensure!(
+        rate > 0 && seconds > 0,
+        "RATE and DURATION must be positive"
+    );
 
-    durable::connect(&url).await?.close().await;
-    let pool = connect(&url, pool_size).await?;
-    let generator = connect(&url, 8).await?;
+    let options = PgPoolOptions::new().max_connections(pool_size);
+    let pool = durable::connect_with(&url, options).await?;
+    let generator = PgPoolOptions::new()
+        .max_connections(8)
+        .connect(&url)
+        .await?;
 
     let step_latency: Latencies = Arc::new(Mutex::new(Histogram::new(3)?));
     let mut registry = Registry::new();
@@ -79,6 +79,7 @@ async fn main() -> anyhow::Result<()> {
 
     let mut config = WorkerConfig::new("bench");
     config.concurrency = concurrency;
+    config.poll_min = Duration::from_millis(poll_ms);
     let (stop, stopped) = oneshot::channel::<()>();
     let worker = tokio::spawn(worker::run(
         pool.clone(),

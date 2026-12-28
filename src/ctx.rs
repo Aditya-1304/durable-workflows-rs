@@ -4,7 +4,7 @@ use crate::registry::BoxFut;
 use crate::retry::{StepOptions, is_permanent};
 use chrono::{DateTime, Utc};
 use serde::{Serialize, de::DeserializeOwned};
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgExecutor, PgPool};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -66,19 +66,9 @@ impl WorkflowCtx {
         match f(&mut *tx).await {
             Ok(value) => {
                 crash_point!("step.after_run_before_checkpoint");
-                self.fence(&mut tx).await?;
-
-                sqlx::query(
-                    "INSERT INTO steps (workflow_id, step_id, name, kind, output, attempts)
-                     VALUES ($1, $2, $3, $4, $5, 1)",
-                )
-                .bind(self.workflow_id)
-                .bind(step_id)
-                .bind(name)
-                .bind(kind)
-                .bind(serde_json::to_value(&value)?)
-                .execute(&mut *tx)
-                .await?;
+                let output = serde_json::to_value(&value)?;
+                self.checkpoint_in(&mut tx, step_id, name, kind, Some(output))
+                    .await?;
 
                 if std::env::var("CRASH_AFTER").is_ok_and(|v| v == name) {
                     eprintln!(">>> CRASH_AFTER={name}: aborting before COMMIT");
@@ -224,26 +214,71 @@ impl WorkflowCtx {
         error: Option<&str>,
         attempts: i32,
     ) -> anyhow::Result<()> {
-        let mut tx = self.pool.begin().await?;
-        self.fence(&mut tx).await?;
+        self.checkpoint(&self.pool, step_id, name, kind, output, error, attempts)
+            .await?;
+        crash_point!("checkpoint.after_commit_before_return");
+        Ok(())
+    }
 
-        sqlx::query(
-            "INSERT INTO steps (workflow_id, step_id, name, kind, output, error, attempts)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)
-             ON CONFLICT DO NOTHING",
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn checkpoint(
+        &self,
+        executor: impl PgExecutor<'_>,
+        step_id: i32,
+        name: &str,
+        kind: &str,
+        output: Option<serde_json::Value>,
+        error: Option<&str>,
+        attempts: i32,
+    ) -> anyhow::Result<bool> {
+        let (owned, saved): (bool, bool) = sqlx::query_as(
+            "WITH owner AS (
+                 UPDATE workflows SET updated_at = now()
+                 WHERE id = $1 AND epoch = $2 AND status = 'RUNNING'
+                 RETURNING id,
+                     CASE WHEN $8 THEN set_config('durable.writer_epoch', $2::text, true) END
+             ), saved AS (
+                 INSERT INTO steps (workflow_id, step_id, name, kind, output, error, attempts)
+                 SELECT id, $3, $4, $5, $6, $7, $9 FROM owner
+                 ON CONFLICT DO NOTHING
+                 RETURNING step_id
+             )
+             SELECT EXISTS (SELECT 1 FROM owner), EXISTS (SELECT 1 FROM saved)",
         )
         .bind(self.workflow_id)
+        .bind(self.epoch)
         .bind(step_id)
         .bind(name)
         .bind(kind)
         .bind(output)
         .bind(error)
+        .bind(cfg!(feature = "failpoints"))
         .bind(attempts)
-        .execute(&mut *tx)
+        .fetch_one(executor)
         .await?;
 
-        tx.commit().await?;
-        crash_point!("checkpoint.after_commit_before_return");
+        if !owned {
+            return Err(Error::Fenced {
+                workflow_id: self.workflow_id,
+                epoch: self.epoch,
+            }
+            .into());
+        }
+        Ok(saved)
+    }
+
+    pub(crate) async fn checkpoint_in(
+        &self,
+        conn: &mut PgConnection,
+        step_id: i32,
+        name: &str,
+        kind: &str,
+        output: Option<serde_json::Value>,
+    ) -> anyhow::Result<()> {
+        let saved = self
+            .checkpoint(conn, step_id, name, kind, output, None, 1)
+            .await?;
+        anyhow::ensure!(saved, "step {step_id} '{name}' is already recorded");
         Ok(())
     }
 
@@ -508,7 +543,8 @@ impl WorkflowCtx {
 
         let value = serde_json::to_value(value)?;
         let mut tx = self.pool.begin().await?;
-        self.fence(&mut tx).await?;
+        self.checkpoint_in(&mut tx, step_id, &name, "event", None)
+            .await?;
 
         sqlx::query(
             "INSERT INTO workflow_events (workflow_id, key, value)
@@ -518,16 +554,6 @@ impl WorkflowCtx {
         .bind(self.workflow_id)
         .bind(key)
         .bind(value)
-        .execute(&mut *tx)
-        .await?;
-
-        sqlx::query(
-            "INSERT INTO steps (workflow_id, step_id, name, kind)
-             VALUES ($1, $2, $3, 'event')",
-        )
-        .bind(self.workflow_id)
-        .bind(step_id)
-        .bind(&name)
         .execute(&mut *tx)
         .await?;
 

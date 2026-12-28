@@ -102,3 +102,46 @@ async fn two_workers_drain_a_queue() -> anyhow::Result<()> {
         .await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn idle_worker_is_woken_without_polling() -> anyhow::Result<()> {
+    let url = std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://postgres:pg@localhost/postgres".into());
+    let pool = durable::connect(&url).await?;
+    let name = Uuid::new_v4().to_string();
+
+    let mut registry = Registry::new();
+    registry.register("quick", |_, _: serde_json::Value| {
+        Box::pin(async { Ok(()) })
+    });
+    let mut config = WorkerConfig::new(&name);
+    config.poll_min = Duration::from_secs(60);
+    config.poll_max = Duration::from_secs(60);
+    let worker = tokio::spawn(worker::run(
+        pool.clone(),
+        Arc::new(registry),
+        config,
+        std::future::pending(),
+    ));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    for _ in 0..2 {
+        let id = queue::enqueue(&pool, &name, "quick", json!(null), Default::default()).await?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let status: String =
+                    sqlx::query_scalar("SELECT status FROM workflows WHERE id = $1")
+                        .bind(id)
+                        .fetch_one(&pool)
+                        .await?;
+                if status == "SUCCESS" {
+                    return anyhow::Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await??;
+    }
+    worker.abort();
+    Ok(())
+}
