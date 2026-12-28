@@ -2,6 +2,11 @@
 name = "durable"
 version = "0.1.0"
 edition = "2024"
+authors = ["Aditya Mandal <mandaladitya1614@gmail.com>"]
+description = "Durable workflows for Rust on Postgres"
+license = "MIT"
+repository = "https://github.com/Aditya-1304/durable-workflows-rs"
+readme = "README.md"
 
 [features]
 failpoints = ["fail/failpoints"]
@@ -27,4 +32,4 @@ tracing-subscriber = "0.3.23"
 uuid = { version = "1.29.3", features = ["serde", "v4", "v5"] }
 
 [workspace]
-members = ["fake-services/payments", "fake-services/travel"]
+members = ["bench", "fake-services/payments", "fake-services/travel"]

@@ -1,0 +1,53 @@
+# Design
+
+durable is a library. Your application is the worker, and workers coordinate only through Postgres.
+
+## Journal and replay
+
+A workflow is an async function. Every operation on `WorkflowCtx` takes the next step number and records its result in the `steps` table, keyed by `(workflow_id, step_id)`.
+
+To resume a workflow, a worker runs the function from the top. An operation that has a journal entry returns the saved result. The first one without an entry executes.
+
+| Operation | Journal entry |
+|-----------|---------------|
+| `step` | Output or error, and the attempt count |
+| `now`, `random_u64`, `uuid` | The value from the first run |
+| `sleep` | Wake time |
+| `recv` | Deadline, then the message or timeout |
+| `start_child` | Child workflow id |
+| Compensation | One entry per undo |
+| `patched` | Marker that the new path was taken |
+
+Replay compares the name and kind of each entry with what the code asks for. On a mismatch, the workflow stops as `NONDETERMINISTIC`.
+
+## Queues and ownership
+
+Workers claim `ENQUEUED` workflows with `FOR UPDATE SKIP LOCKED`. A claim sets an owner and a lease, and increments the workflow's `epoch`.
+
+Heartbeats extend the lease. When a lease expires, a reaper returns the workflow to the queue. Every checkpoint and final status requires the current epoch, so a worker that lost its lease cannot write.
+
+| Setting | Default |
+|---------|---------|
+| Concurrency | 10 workflows |
+| Lease | 30 s |
+| Heartbeat | 10 s |
+| Reaper interval | 15 s |
+
+## Waiting
+
+A suspended workflow goes back to the queue with a wake time and holds no memory. A sleep suspends if more than five seconds remain. A `recv` suspends whenever no message is waiting, and a signal on its topic makes it claimable at once.
+
+## Versioning
+
+Each workflow records an `app_version`, and only workers with the same version claim it. The default is the crate version and git commit. To run new code against old workflows, keep `app_version` fixed and guard changes with `ctx.patched`.
+
+## Tables
+
+| Table | Contents |
+|-------|----------|
+| `workflows` | Input, status, result, queue and ownership |
+| `steps` | The journal |
+| `notifications` | Signals sent to workflows |
+| `workflow_events` | Values published by workflows |
+
+The schema is in [`migrations`](../migrations).

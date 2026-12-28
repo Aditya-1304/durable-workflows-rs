@@ -83,11 +83,16 @@ async fn charge(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
-    match charge_inner(&app, &headers, body).await {
+    let task = tokio::spawn(async move { charge_inner(&app, &headers, body).await });
+    let result = match task.await {
+        Ok(result) => result.map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    match result {
         Ok((status, v)) => (status, Json(v)),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e.to_string() })),
+            Json(json!({ "error": e })),
         ),
     }
 }

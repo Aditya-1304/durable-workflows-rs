@@ -1,0 +1,110 @@
+# durable: Postgres-Native Durable Execution for Rust
+
+#### [Design](docs/design.md) • [Guarantees](docs/guarantees.md) • [Crash report](docs/crash-report.md) • [Examples](examples) • [Contributing](CONTRIBUTING.md)
+
+---
+
+> [!NOTE]
+> durable is pre-release and not published on crates.io. APIs and the database schema may change.
+
+## What is durable?
+
+durable is a Rust library for writing workflows that survive crashes and restarts. It needs only Postgres: there is no separate server or orchestrator.
+
+Each step of a workflow is checkpointed in Postgres. When a process dies, another worker runs the workflow again from the top, answers finished steps from their checkpoints and continues from the first unfinished one.
+
+```rust
+async fn order(ctx: &mut WorkflowCtx, id: u32) -> anyhow::Result<()> {
+    ctx.step("reserve", || reserve(id)).await?;
+    ctx.step_with_key("charge", |key| charge(id, key)).await?;
+    let approval: Option<String> = ctx.recv("approval", Duration::from_secs(86_400)).await?;
+    if approval.is_some() {
+        ctx.step("ship", || ship(id)).await?;
+    }
+    Ok(())
+}
+```
+
+```rust
+let pool = durable::connect(&database_url).await?;
+
+let mut registry = Registry::new();
+registry.register("order", |ctx, id: u32| Box::pin(order(ctx, id)));
+
+queue::enqueue(&pool, "orders", "order", 42.into(), Default::default()).await?;
+
+worker::run(pool, Arc::new(registry), WorkerConfig::new("orders"), async {
+    let _ = tokio::signal::ctrl_c().await;
+})
+.await?;
+```
+
+## Features
+
+| Feature | API |
+|---------|-----|
+| Checkpointed steps, with retries | `step`, `step_with_options` |
+| Idempotency keys | `step_with_key` |
+| Database writes committed with their checkpoint | `tx_step` |
+| Recorded time and randomness | `now`, `random_u64`, `uuid` |
+| Queues, leases and fencing | `queue::enqueue`, `worker::run` |
+| Durable sleep | `sleep` |
+| Signals and events | `recv`, `signal::send`, `set_event`, `signal::get_event` |
+| Child workflows | `start_child` |
+| Sagas | `saga_step`, `Saga::compensate` |
+| Versioning | `patched`, `deprecate_patch`, `app_version` |
+
+## Getting started
+
+You need a recent stable Rust toolchain and Docker.
+
+```sh
+docker run -d --name pg -e POSTGRES_PASSWORD=pg -p 5432:5432 postgres:17
+git clone https://github.com/Aditya-1304/durable-workflows-rs
+cd durable-workflows-rs
+cargo run --example worker -- enqueue 10
+STEP_MS=5000 cargo run --example worker -- work
+```
+
+Stop the worker mid-run with `pkill -9 -f 'examples/worker work'`, then start it again. Unfinished workflows resume within about 45 seconds, once their lease expires, and finished steps do not run again.
+
+To use the library in your own project:
+
+```toml
+[dependencies]
+durable = { git = "https://github.com/Aditya-1304/durable-workflows-rs" }
+```
+
+Migrations run when you call `durable::connect`.
+
+## CLI
+
+```sh
+cargo run --bin durable -- list [--waiting | --by-version]
+cargo run --bin durable -- signal <workflow-id> <topic> '<json>' [message-id]
+cargo run --bin durable -- cancel <workflow-id>
+cargo run --bin durable -- export <workflow-id>
+cargo run --bin durable -- fork <workflow-id> --from-step <n> [--app-version <version>]
+```
+
+The CLI reads `DATABASE_URL`, which defaults to `postgres://postgres:pg@localhost:5432/postgres`.
+
+## Examples
+
+- [`order`](examples/order.rs): a payment with an idempotency key, plus recovery and replay.
+- [`wallet`](examples/wallet.rs): a transactional step.
+- [`worker`](examples/worker.rs): queue workers.
+- [`trip`](examples/trip.rs): a saga and child workflow fan-out.
+- [`checkout`](examples/checkout.rs): deploying new code while workflows are running.
+
+## Limitations
+
+- Steps run at least once. Use idempotency keys for external calls.
+- Workflow code must be deterministic.
+- Postgres is a single point of failure.
+- There is no dashboard, metrics, scheduling or rate limiting.
+- There are no published benchmarks.
+
+## License
+
+[MIT](LICENSE) © 2026 Aditya Mandal
