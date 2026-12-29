@@ -27,6 +27,7 @@ pub type Latencies = Arc<Mutex<Histogram<u64>>>;
 pub struct Settings {
     pub url: String,
     pub concurrency: usize,
+    pub claim_batch: usize,
     pub pool_size: u32,
     pub poll: Option<Duration>,
     pub workers: u32,
@@ -154,6 +155,7 @@ impl Engine {
 
         let mut config = WorkerConfig::new(QUEUE);
         config.concurrency = settings.concurrency;
+        config.claim_batch = settings.claim_batch;
         if let Some(poll) = settings.poll {
             config.poll_min = poll;
         }

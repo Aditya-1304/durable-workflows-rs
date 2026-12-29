@@ -178,8 +178,10 @@ impl Write for StepWrite {
 
         sqlx::query_as(
             "WITH input AS MATERIALIZED (
-                 SELECT * FROM unnest($1::uuid[], $2::bigint[], $3::int[], $4::text[],
-                                      $5::text[], $6::jsonb[], $7::text[], $8::int[])
+                 SELECT * FROM unnest(
+                     (SELECT $1::uuid[]), (SELECT $2::bigint[]), (SELECT $3::int[]),
+                     (SELECT $4::text[]), (SELECT $5::text[]), (SELECT $6::jsonb[]),
+                     (SELECT $7::text[]), (SELECT $8::int[]))
                      AS i (workflow_id, epoch, step_id, name, kind, output, error, attempts)
              ), owner AS MATERIALIZED (
                  SELECT w.id, w.epoch FROM input i CROSS JOIN LATERAL (
@@ -224,7 +226,9 @@ impl Write for FinalWrite {
 
         sqlx::query_as(
             "WITH input AS MATERIALIZED (
-                 SELECT * FROM unnest($1::uuid[], $2::bigint[], $3::text[], $4::jsonb[], $5::text[])
+                 SELECT * FROM unnest(
+                     (SELECT $1::uuid[]), (SELECT $2::bigint[]), (SELECT $3::text[]),
+                     (SELECT $4::jsonb[]), (SELECT $5::text[]))
                      AS i (workflow_id, epoch, status, output, error)
              ), owner AS MATERIALIZED (
                  SELECT w.id, w.epoch FROM input i CROSS JOIN LATERAL (

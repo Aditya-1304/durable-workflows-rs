@@ -14,7 +14,6 @@ use uuid::Uuid;
 mod engine;
 
 const DRAIN: Duration = Duration::from_secs(120);
-const SETTLE: Duration = Duration::from_secs(15);
 
 fn setting<T: std::str::FromStr>(name: &str, default: T) -> anyhow::Result<T>
 where
@@ -47,9 +46,11 @@ async fn main() -> anyhow::Result<()> {
     let warmup: u32 = setting("WARMUP", 5)?;
     let steps: u32 = setting("STEPS", 3)?;
     let poll_ms: u64 = setting("POLL_MS", 0)?;
+    let settle: u64 = setting("SETTLE", 15)?;
     let settings = Settings {
         url: std::env::var("DATABASE_URL")?,
         concurrency: setting("CONCURRENCY", 100)?,
+        claim_batch: setting("CLAIM_BATCH", usize::MAX)?,
         pool_size: setting("POOL", 16)?,
         poll: (poll_ms > 0).then(|| Duration::from_millis(poll_ms)),
         workers: setting("WORKERS", 1)?,
@@ -68,7 +69,7 @@ async fn main() -> anyhow::Result<()> {
         helpers.push(Engine::start(&name, &settings, step_latency.clone()).await?);
     }
     let observer = PgPool::connect(&settings.url).await?;
-    tokio::time::sleep(SETTLE).await;
+    tokio::time::sleep(Duration::from_secs(settle)).await;
 
     let period = Duration::from_secs(1) / rate;
     let mut ticks = tokio::time::interval(period);

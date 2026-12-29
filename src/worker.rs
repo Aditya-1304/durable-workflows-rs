@@ -28,6 +28,7 @@ pub struct WorkerConfig {
     pub queue: String,
     pub app_version: String,
     pub concurrency: usize,
+    pub claim_batch: usize,
     pub poll_min: Duration,
     pub poll_max: Duration,
     pub lease: Duration,
@@ -43,6 +44,7 @@ impl WorkerConfig {
             queue: queue.into(),
             app_version: version::DEFAULT.to_string(),
             concurrency: 10,
+            claim_batch: usize::MAX,
             poll_min: Duration::from_millis(100),
             poll_max: Duration::from_secs(2),
             lease: Duration::from_secs(30),
@@ -131,6 +133,7 @@ impl Worker {
             !config.poll_min.is_zero() && config.poll_min <= config.poll_max,
             "poll_min must be positive and no longer than poll_max"
         );
+        anyhow::ensure!(config.claim_batch > 0, "claim_batch must be positive");
         Ok(Self(Arc::new(Inner {
             pool,
             registry,
@@ -267,13 +270,14 @@ impl Worker {
                 _ = &mut shutdown => break,
                 permit = slots.acquire() => drop(permit?),
             }
-            let free = slots.available_permits().max(1) as i64;
+            let free = slots.available_permits().max(1);
+            let limit = free.min(config.claim_batch) as i64;
 
             let claimed = queue::claim(
                 pool,
                 &config.executor_id,
                 &config.queue,
-                free,
+                limit,
                 config.lease,
                 &config.app_version,
             )
