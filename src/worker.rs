@@ -13,7 +13,7 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
-    batch::{Batcher, StartWrite},
+    batch::{Batcher, Outcome, StartWrite},
     executor,
     failpoint::crash_point,
     notify,
@@ -29,6 +29,7 @@ pub struct WorkerConfig {
     pub app_version: String,
     pub concurrency: usize,
     pub claim_batch: usize,
+    pub write_batch: usize,
     pub poll_min: Duration,
     pub poll_max: Duration,
     pub lease: Duration,
@@ -45,6 +46,7 @@ impl WorkerConfig {
             app_version: version::DEFAULT.to_string(),
             concurrency: 10,
             claim_batch: usize::MAX,
+            write_batch: 32,
             poll_min: Duration::from_millis(100),
             poll_max: Duration::from_secs(2),
             lease: Duration::from_secs(30),
@@ -133,7 +135,10 @@ impl Worker {
             !config.poll_min.is_zero() && config.poll_min <= config.poll_max,
             "poll_min must be positive and no longer than poll_max"
         );
-        anyhow::ensure!(config.claim_batch > 0, "claim_batch must be positive");
+        anyhow::ensure!(
+            config.claim_batch > 0 && config.write_batch > 0,
+            "claim_batch and write_batch must be positive"
+        );
         Ok(Self(Arc::new(Inner {
             pool,
             registry,
@@ -202,10 +207,9 @@ impl Worker {
 
         tasks.spawn(async move {
             let _permit = permit;
-            let inserted = if batcher.start(&start).await {
-                Ok(true)
-            } else {
-                queue::insert_running(&pool, &start).await
+            let inserted = match batcher.start(&start).await {
+                Outcome::Saved => Ok(true),
+                _ => queue::insert_running(&pool, &start).await,
             };
             let is_new = matches!(inserted, Ok(true));
             crash_point!("start.after_commit", is_new);
@@ -239,7 +243,8 @@ impl Worker {
         {
             let mut tasks = tasks.lock().unwrap();
             anyhow::ensure!(tasks.is_none(), "this worker is already running");
-            *tasks = Some((Batcher::spawn(pool, &mut background), JoinSet::new()));
+            let batcher = Batcher::spawn(pool, &mut background, config.write_batch);
+            *tasks = Some((batcher, JoinSet::new()));
         }
         let _accepting = Accepting(tasks);
         let mut idle = config.poll_min;

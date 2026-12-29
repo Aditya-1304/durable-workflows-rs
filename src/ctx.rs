@@ -1,6 +1,7 @@
-use crate::batch::{Batcher, StepWrite};
+use crate::batch::{Batcher, Outcome, StepWrite};
 use crate::error::Error;
 use crate::failpoint::{crash_point, stamp_epoch};
+use crate::persist;
 use crate::registry::BoxFut;
 use crate::retry::{StepOptions, is_permanent};
 use chrono::{DateTime, Utc};
@@ -248,7 +249,8 @@ impl WorkflowCtx {
         error: Option<&str>,
         attempts: i32,
     ) -> anyhow::Result<()> {
-        let batched = match &self.batcher {
+        let error = error.map(persist::storable);
+        let outcome = match &self.batcher {
             Some(batcher) => {
                 let write = Arc::new(StepWrite {
                     workflow_id: self.workflow_id,
@@ -257,19 +259,46 @@ impl WorkflowCtx {
                     name: name.to_string(),
                     kind: kind.to_string(),
                     output: output.clone(),
-                    error: error.map(str::to_string),
+                    error: error.clone(),
                     attempts,
                 });
                 batcher.step(&write).await
             }
-            None => false,
+            None => Outcome::Unsaved,
         };
-        if !batched {
-            self.checkpoint(&self.pool, step_id, name, kind, output, error, attempts)
-                .await?;
+        let rejected = match outcome {
+            Outcome::Saved => None,
+            Outcome::Rejected(reason) => Some(reason),
+            Outcome::Unsaved => {
+                let (output, error) = (&output, error.as_deref());
+                let saved = persist::retry!(
+                    self.checkpoint(&self.pool, step_id, name, kind, output, error, attempts)
+                        .await
+                );
+                match saved {
+                    Ok(_) => None,
+                    Err(e) => Some(persist::rejection(&e).ok_or(e)?),
+                }
+            }
+        };
+        let Some(reason) = rejected else {
+            crash_point!("checkpoint.after_commit_before_return");
+            return Ok(());
+        };
+
+        let message = format!("result could not be saved: {}", persist::storable(&reason));
+        let error = Some(message.as_str());
+        persist::retry!(
+            self.checkpoint(&self.pool, step_id, name, kind, &None, error, attempts)
+                .await
+        )?;
+        Err(Error::StepFailed {
+            step_id,
+            name: name.to_string(),
+            attempts,
+            message,
         }
-        crash_point!("checkpoint.after_commit_before_return");
-        Ok(())
+        .into())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -279,7 +308,7 @@ impl WorkflowCtx {
         step_id: i32,
         name: &str,
         kind: &str,
-        output: Option<serde_json::Value>,
+        output: &Option<serde_json::Value>,
         error: Option<&str>,
         attempts: i32,
     ) -> anyhow::Result<bool> {
@@ -329,7 +358,7 @@ impl WorkflowCtx {
         output: Option<serde_json::Value>,
     ) -> anyhow::Result<()> {
         let saved = self
-            .checkpoint(conn, step_id, name, kind, output, None, 1)
+            .checkpoint(conn, step_id, name, kind, &output, None, 1)
             .await?;
         anyhow::ensure!(saved, "step {step_id} '{name}' is already recorded");
         Ok(())

@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 use serde_json::Value;
 use sqlx::PgPool;
@@ -8,9 +8,11 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::executor::FIRST_EPOCH;
+use crate::{
+    executor::FIRST_EPOCH,
+    persist::{Backoff, is_rejected},
+};
 
-const MAX_BATCH: usize = 128;
 const WRITERS: usize = 4;
 
 pub(crate) struct StepWrite {
@@ -43,15 +45,22 @@ pub(crate) struct StartWrite {
     pub app_version: String,
 }
 
+pub(crate) enum Outcome {
+    Saved,
+    Unsaved,
+    Rejected(String),
+}
+
 struct Job<T> {
     write: Arc<T>,
-    saved: oneshot::Sender<bool>,
+    answer: oneshot::Sender<Outcome>,
 }
 
 type Inbox<T> = Arc<Mutex<mpsc::UnboundedReceiver<Job<T>>>>;
 
 #[derive(Clone)]
 pub(crate) struct Batcher {
+    max: usize,
     starts: mpsc::UnboundedSender<Job<StartWrite>>,
     steps: mpsc::UnboundedSender<Job<StepWrite>>,
     finals: mpsc::UnboundedSender<Job<FinalWrite>>,
@@ -66,58 +75,94 @@ trait Write: Send + Sync + 'static {
 }
 
 impl Batcher {
-    pub fn spawn(pool: &PgPool, tasks: &mut JoinSet<()>) -> Self {
+    pub fn spawn(pool: &PgPool, tasks: &mut JoinSet<()>, max: usize) -> Self {
         Self {
-            starts: spawn_writers(pool, tasks),
-            steps: spawn_writers(pool, tasks),
-            finals: spawn_writers(pool, tasks),
+            max,
+            starts: spawn_writers(pool, tasks, max),
+            steps: spawn_writers(pool, tasks, max),
+            finals: spawn_writers(pool, tasks, max),
         }
     }
 
-    pub async fn start(&self, write: &Arc<StartWrite>) -> bool {
-        submit(&self.starts, write).await
+    pub async fn start(&self, write: &Arc<StartWrite>) -> Outcome {
+        self.submit(&self.starts, write).await
     }
 
-    pub async fn step(&self, write: &Arc<StepWrite>) -> bool {
-        submit(&self.steps, write).await
+    pub async fn step(&self, write: &Arc<StepWrite>) -> Outcome {
+        self.submit(&self.steps, write).await
     }
 
-    pub async fn finish(&self, write: &Arc<FinalWrite>) -> bool {
-        submit(&self.finals, write).await
+    pub async fn finish(&self, write: &Arc<FinalWrite>) -> Outcome {
+        self.submit(&self.finals, write).await
     }
-}
 
-async fn submit<T>(inbox: &mpsc::UnboundedSender<Job<T>>, write: &Arc<T>) -> bool {
-    let (saved, answer) = oneshot::channel();
-    let job = Job {
-        write: write.clone(),
-        saved,
-    };
-    inbox.send(job).is_ok() && answer.await.unwrap_or(false)
+    async fn submit<T>(&self, inbox: &mpsc::UnboundedSender<Job<T>>, write: &Arc<T>) -> Outcome {
+        if self.max == 1 {
+            return Outcome::Unsaved;
+        }
+        let (answer, receiver) = oneshot::channel();
+        let job = Job {
+            write: write.clone(),
+            answer,
+        };
+        let _ = inbox.send(job);
+        receiver.await.unwrap_or(Outcome::Unsaved)
+    }
 }
 
 fn spawn_writers<T: Write>(
     pool: &PgPool,
     tasks: &mut JoinSet<()>,
+    max: usize,
 ) -> mpsc::UnboundedSender<Job<T>> {
     let (sender, receiver) = mpsc::unbounded_channel();
     let inbox = Arc::new(Mutex::new(receiver));
     for _ in 0..WRITERS {
-        tasks.spawn(write_batches(pool.clone(), inbox.clone()));
+        tasks.spawn(write_batches(pool.clone(), inbox.clone(), max));
     }
     sender
 }
 
-async fn write_batches<T: Write>(pool: PgPool, inbox: Inbox<T>) {
-    let mut jobs = Vec::with_capacity(MAX_BATCH);
-    while inbox.lock().await.recv_many(&mut jobs, MAX_BATCH).await > 0 {
+async fn write_batches<T: Write>(pool: PgPool, inbox: Inbox<T>, max: usize) {
+    let mut jobs = Vec::with_capacity(max);
+    while inbox.lock().await.recv_many(&mut jobs, max).await > 0 {
+        save_all(&pool, std::mem::take(&mut jobs)).await;
+    }
+}
+
+async fn save_all<T: Write>(pool: &PgPool, jobs: Vec<Job<T>>) {
+    let mut backoff = Backoff::new();
+    let mut waiting = VecDeque::from([jobs]);
+
+    while let Some(mut jobs) = waiting.pop_front() {
         let writes: Vec<_> = jobs.iter().map(|job| job.write.clone()).collect();
-        let saved = T::save(&pool, &writes).await.unwrap_or_else(|e| {
-            tracing::debug!("batch failed, writing one by one: {e:#}");
-            Vec::new()
-        });
-        for job in jobs.drain(..) {
-            let _ = job.saved.send(saved.contains(&job.write.key()));
+        let error = match T::save(pool, &writes).await {
+            Ok(saved) => {
+                for job in jobs {
+                    let outcome = match saved.contains(&job.write.key()) {
+                        true => Outcome::Saved,
+                        false => Outcome::Unsaved,
+                    };
+                    let _ = job.answer.send(outcome);
+                }
+                continue;
+            }
+            Err(e) => e,
+        };
+
+        let rejected = is_rejected(&error);
+        tracing::warn!(rows = jobs.len(), rejected, "batch failed: {error:#}");
+        if !rejected && !backoff.wait().await {
+            continue;
+        }
+        if jobs.len() > 1 {
+            let rest = jobs.split_off(jobs.len() / 2);
+            waiting.push_front(rest);
+            waiting.push_front(jobs);
+        } else if !rejected {
+            waiting.push_back(jobs);
+        } else if let Some(job) = jobs.pop() {
+            let _ = job.answer.send(Outcome::Rejected(error.to_string()));
         }
     }
 }

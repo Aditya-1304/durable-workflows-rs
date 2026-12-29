@@ -10,6 +10,7 @@ pub mod executor;
 pub mod failpoint;
 pub mod fixture;
 mod notify;
+mod persist;
 pub mod queue;
 pub mod registry;
 pub mod replay;

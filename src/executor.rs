@@ -5,11 +5,11 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::{
-    batch::{Batcher, FinalWrite},
+    batch::{Batcher, FinalWrite, Outcome},
     child,
     ctx::WorkflowCtx,
     failpoint::crash_point,
-    notify,
+    notify, persist,
     queue::Claimed,
     registry::Registry,
     version,
@@ -82,13 +82,12 @@ async fn drive(
     let func = registry
         .get(name)
         .ok_or_else(|| anyhow::anyhow!("no workflow registered with name '{name}'"))?;
-    let pool = ctx.pool.clone();
     let id = ctx.workflow_id;
 
     let (status, output, error) = match func(&mut ctx, input).await {
         Ok(output) => ("SUCCESS", Some(output), None),
 
-        Err(e) if e.downcast_ref::<sqlx::Error>().is_some() => return Err(e),
+        Err(e) if e.is::<sqlx::Error>() && persist::rejection(&e).is_none() => return Err(e),
         Err(e) => match e.downcast_ref::<Error>() {
             Some(Error::Suspended { .. }) => {
                 tracing::debug!(workflow_id = %id, "workflow suspended");
@@ -107,45 +106,74 @@ async fn drive(
     };
 
     crash_point!("complete.before_status");
+    let write = Arc::new(FinalWrite {
+        workflow_id: id,
+        epoch,
+        status,
+        output,
+        error: error.as_deref().map(persist::storable),
+    });
+    let Err(e) = complete(&ctx, &write, may_have_parent).await else {
+        return Ok(());
+    };
+    let Some(reason) = persist::rejection(&e) else {
+        return Err(e);
+    };
+    let write = Arc::new(FinalWrite {
+        workflow_id: id,
+        epoch,
+        status: "ERROR",
+        output: None,
+        error: Some(format!(
+            "result could not be saved: {}",
+            persist::storable(&reason)
+        )),
+    });
+    complete(&ctx, &write, may_have_parent).await
+}
+
+async fn complete(
+    ctx: &WorkflowCtx,
+    write: &Arc<FinalWrite>,
+    may_have_parent: bool,
+) -> anyhow::Result<()> {
+    let pool = &ctx.pool;
     if may_have_parent {
-        let mut tx = pool.begin().await?;
-        let Some(parent) = finish(&mut *tx, id, epoch, status, &output, &error).await? else {
-            return Ok(());
-        };
-        let woken = match parent {
-            Some(parent) => child::notify_parent(&mut tx, parent, id, output, error).await?,
-            None => None,
-        };
-        tx.commit().await?;
-        if let Some(queue) = woken {
-            notify::wake(&pool, queue).await;
+        return persist::retry!(finish_child(pool, write).await);
+    }
+
+    let outcome = match &ctx.batcher {
+        Some(batcher) => batcher.finish(write).await,
+        None => Outcome::Unsaved,
+    };
+    if !matches!(outcome, Outcome::Saved) {
+        persist::retry!(finish(pool, write).await)?;
+    }
+    Ok(())
+}
+
+async fn finish_child(pool: &PgPool, write: &FinalWrite) -> anyhow::Result<()> {
+    let mut tx = pool.begin().await?;
+    let Some(parent) = finish(&mut *tx, write).await? else {
+        return Ok(());
+    };
+    let woken = match parent {
+        Some(parent) => {
+            let (output, error) = (write.output.clone(), write.error.clone());
+            child::notify_parent(&mut tx, parent, write.workflow_id, output, error).await?
         }
-    } else {
-        let write = Arc::new(FinalWrite {
-            workflow_id: id,
-            epoch,
-            status,
-            output,
-            error,
-        });
-        let batched = match &ctx.batcher {
-            Some(batcher) => batcher.finish(&write).await,
-            None => false,
-        };
-        if !batched {
-            finish(&pool, id, epoch, status, &write.output, &write.error).await?;
-        }
+        None => None,
+    };
+    tx.commit().await?;
+    if let Some(queue) = woken {
+        notify::wake(pool, queue).await;
     }
     Ok(())
 }
 
 async fn finish(
     executor: impl PgExecutor<'_>,
-    id: Uuid,
-    epoch: i64,
-    status: &str,
-    output: &Option<Value>,
-    error: &Option<String>,
+    write: &FinalWrite,
 ) -> anyhow::Result<Option<Option<Uuid>>> {
     let updated = sqlx::query_scalar(
         "WITH owner AS MATERIALIZED (
@@ -159,17 +187,17 @@ async fn finish(
          FROM owner WHERE w.id = owner.id
          RETURNING w.parent_id",
     )
-    .bind(id)
-    .bind(epoch)
-    .bind(status)
-    .bind(output)
-    .bind(error)
+    .bind(write.workflow_id)
+    .bind(write.epoch)
+    .bind(write.status)
+    .bind(&write.output)
+    .bind(&write.error)
     .bind(cfg!(feature = "failpoints"))
     .fetch_optional(executor)
     .await?;
 
     if updated.is_none() {
-        tracing::warn!(workflow_id = %id, epoch, "fenced: final status discarded");
+        tracing::warn!(workflow_id = %write.workflow_id, epoch = write.epoch, "fenced: final status discarded");
     }
     Ok(updated)
 }

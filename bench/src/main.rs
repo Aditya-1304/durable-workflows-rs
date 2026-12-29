@@ -46,11 +46,13 @@ async fn main() -> anyhow::Result<()> {
     let warmup: u32 = setting("WARMUP", 5)?;
     let steps: u32 = setting("STEPS", 3)?;
     let poll_ms: u64 = setting("POLL_MS", 0)?;
+    let write_batch: usize = setting("WRITE_BATCH", 0)?;
     let settle: u64 = setting("SETTLE", 15)?;
     let settings = Settings {
         url: std::env::var("DATABASE_URL")?,
         concurrency: setting("CONCURRENCY", 100)?,
         claim_batch: setting("CLAIM_BATCH", usize::MAX)?,
+        write_batch: (write_batch > 0).then_some(write_batch),
         pool_size: setting("POOL", 16)?,
         poll: (poll_ms > 0).then(|| Duration::from_millis(poll_ms)),
         workers: setting("WORKERS", 1)?,

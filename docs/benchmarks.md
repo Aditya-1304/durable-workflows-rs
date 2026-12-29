@@ -145,8 +145,23 @@ Each row compares the code just before and after that change, so the rows do not
 - The first row is a median of five runs before and three after.
 - The index costs about 5% of maximum throughput with 10 steps.
 - Cached plans did not change maximum throughput. They halved the time Postgres spent on step saves at 200/s.
-- Grouping writes from different workflows into one commit has no row because it was not measured on its own.
+- Grouping writes from different workflows into one commit is measured separately below.
 - Capping how many workflows a worker claims at once did not help. Without steps, a cap of 8 cut throughput from 16,117/s to 2,216/s. With 10 steps it made no clear difference.
+
+### Batching and failures
+
+Workflows with 10 steps, 100 at a time, from a full queue. Medians of three runs, except crashes, which are medians of six. Speeds use batches of 32, now the default. The failure rows were measured with batches of 128.
+
+| | No batching | Batching |
+|---|-------------|----------|
+| Steps/s, 10 connections | 5,685 | **30,174** |
+| Steps/s, 64 connections | 26,082 | **30,054** |
+| Finished steps run again after repeated disconnects | 0 | 0 |
+| Finished steps lost when the process is killed | 23.5 | 1 |
+
+Batching helps most when connections are scarce, and little when they are not. Batches of 8 were slower than no batching at 64 connections, and batches of 128 were no faster than 32. Setting `commit_delay` instead of batching gave between 2,690 and 24,789 steps/s.
+
+The other tables on this page were measured with batches of 128.
 
 ## Method
 
@@ -161,6 +176,7 @@ Each row compares the code just before and after that change, so the rows do not
 ## What the comparison leaves out
 
 - DBOS does more, including schedules, rate limits, partitioned queues, streams and support for several languages. It stores more columns and indexes per workflow, and some of the difference is the cost of features durablegres lacks. Its partitioned queue and stream benchmarks have no equivalent here.
+- DBOS for Rust is before 1.0. Its developers say it lacks some performance work already done in their Python and TypeScript versions.
 - durablegres was optimized against these workloads. DBOS was tuned only through its polling interval, concurrency and pool size.
 - Servers with many cores, and workers on separate machines, were not tested. DBOS publishes results for both.
 
@@ -198,4 +214,4 @@ For other settings, run it without a suite:
 ENGINES="durable dbos-direct" RUNS=3 DURATION=45 STEP_COUNTS=1 RATES="50 800" ./bench/run.sh
 ```
 
-The engines are `durable` (queue), `durable-direct`, `dbos` (10 ms polling), `dbos-1ms`, `dbos-default` and `dbos-direct`. `STEP_COUNTS=0` runs workflows without steps. `POOL`, `CONCURRENCY`, `WORKERS`, `ENQUEUE_POOL`, `CLAIM_BATCH`, `PAYLOAD` (bytes) and `SETTLE` set the rest.
+The engines are `durable` (queue), `durable-direct`, `dbos` (10 ms polling), `dbos-1ms`, `dbos-default` and `dbos-direct`. `STEP_COUNTS=0` runs workflows without steps. `POOL`, `CONCURRENCY`, `WORKERS`, `ENQUEUE_POOL`, `CLAIM_BATCH`, `WRITE_BATCH`, `PAYLOAD` (bytes) and `SETTLE` set the rest.

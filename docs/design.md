@@ -41,9 +41,16 @@ Set the pool size with `durablegres::connect_with(url, durablegres::pool_options
 
 ## Batched writes
 
-Under load, a worker groups writes from different workflows into one transaction. This covers direct starts, step results and final statuses, up to 128 rows each. Nothing waits for a batch to fill: a writer takes whatever is queued, so at low load a batch holds one row.
+Under load, a worker groups writes from different workflows into one transaction. This covers direct starts, step results and final statuses, up to 32 rows each. Nothing waits for a batch to fill: a writer takes whatever is queued, so at low load a batch holds one row.
 
-A step still returns only after its result is committed. Each row is checked against its own workflow's epoch, so a lost lease rejects that row and not the rest. A rejected or failed row is retried on its own to get its exact error.
+A step still returns only after its result is committed. Each row is checked against its own workflow's epoch, so a lost lease rejects that row and not the rest. A row that was not saved is retried on its own to get its exact error.
+
+When a whole batch fails, it is split in half and tried again until the row at fault is alone:
+
+- **Result Postgres cannot store,** such as text with a NUL character: the step fails with an error in its journal, and the other rows are saved.
+- **Lost connection or restart:** results stay in memory and are retried for up to 30 seconds, so finished steps do not run again. The epoch check still rejects them if another worker has taken over.
+
+If the process dies, each running workflow can lose at most its current step, with or without batching. `WorkerConfig::write_batch` sets the batch size, and 1 turns batching off.
 
 `transaction` steps, workflows with a parent and all other operations use their own transactions.
 

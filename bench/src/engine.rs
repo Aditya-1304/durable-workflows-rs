@@ -28,6 +28,7 @@ pub struct Settings {
     pub url: String,
     pub concurrency: usize,
     pub claim_batch: usize,
+    pub write_batch: Option<usize>,
     pub pool_size: u32,
     pub poll: Option<Duration>,
     pub workers: u32,
@@ -156,6 +157,9 @@ impl Engine {
         let mut config = WorkerConfig::new(QUEUE);
         config.concurrency = settings.concurrency;
         config.claim_batch = settings.claim_batch;
+        if let Some(write_batch) = settings.write_batch {
+            config.write_batch = write_batch;
+        }
         if let Some(poll) = settings.poll {
             config.poll_min = poll;
         }
