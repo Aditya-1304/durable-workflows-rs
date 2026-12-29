@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use durable::{ctx::WorkflowCtx, error::Error, executor, queue, registry::Registry, version};
+use durablegres::{ctx::WorkflowCtx, error::Error, executor, queue, registry::Registry, version};
 use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -17,7 +17,7 @@ async fn count(pool: &PgPool, sql: &'static str, id: Uuid) -> anyhow::Result<i64
 async fn zombie_cannot_write() -> anyhow::Result<()> {
     let url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://postgres:pg@localhost/postgres".into());
-    let pool = durable::connect(&url).await?;
+    let pool = durablegres::connect(&url).await?;
     sqlx::query("CREATE TABLE IF NOT EXISTS fence_probe (workflow_id UUID NOT NULL)")
         .execute(&pool)
         .await?;

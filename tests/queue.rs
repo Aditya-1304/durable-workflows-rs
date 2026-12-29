@@ -1,7 +1,7 @@
 use std::{collections::HashSet, time::Duration};
 
-use durable::queue::{EnqueueOptions, claim, enqueue};
-use durable::version;
+use durablegres::queue::{EnqueueOptions, claim, enqueue};
+use durablegres::version;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -9,7 +9,7 @@ use uuid::Uuid;
 async fn enqueue_twice_with_same_id_creates_one_row() -> anyhow::Result<()> {
     let url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://postgres:pg@localhost/postgres".into());
-    let pool = durable::connect(&url).await?;
+    let pool = durablegres::connect(&url).await?;
 
     let id = Uuid::new_v4();
     let opts = EnqueueOptions {
@@ -37,7 +37,7 @@ async fn enqueue_twice_with_same_id_creates_one_row() -> anyhow::Result<()> {
 async fn concurrent_claims_never_overlap() -> anyhow::Result<()> {
     let url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://postgres:pg@localhost/postgres".into());
-    let pool = durable::connect(&url).await?;
+    let pool = durablegres::connect(&url).await?;
     let queue = format!("test-claim-{}", Uuid::new_v4());
 
     for _ in 0..20 {

@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
-use durable::{
+use durablegres::{
     ctx::WorkflowCtx,
     failpoint::FailScenario,
     queue::EnqueueOptions,
@@ -124,7 +124,7 @@ async fn fanout(ctx: &mut WorkflowCtx) -> anyhow::Result<()> {
 async fn main() -> anyhow::Result<()> {
     let _scenario = FailScenario::setup();
     tracing_subscriber::fmt::init();
-    let pool = durable::connect(&std::env::var("DATABASE_URL")?).await?;
+    let pool = durablegres::connect(&std::env::var("DATABASE_URL")?).await?;
 
     let mut registry = Registry::new();
     registry.register("order", |ctx, _: Value| Box::pin(order(ctx)));

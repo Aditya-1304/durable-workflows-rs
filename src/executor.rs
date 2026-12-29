@@ -23,7 +23,7 @@ pub async fn start_workflow(
     name: &str,
     input: Value,
 ) -> anyhow::Result<Uuid> {
-    let id = Uuid::new_v4();
+    let id = Uuid::now_v7();
 
     sqlx::query(
         "INSERT INTO workflows (id, name, input, status, app_version)

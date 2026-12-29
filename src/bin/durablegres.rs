@@ -1,18 +1,18 @@
-use durable::{fixture, queue, signal, version};
+use durablegres::{fixture, queue, signal, version};
 use uuid::Uuid;
 
 const USAGE: &str = "usage:
-  durable signal <workflow-id> <topic> '<json>' [message-id]
-  durable list [--waiting | --by-version]
-  durable cancel <workflow-id>
-  durable export <workflow-id>
-  durable fork <workflow-id> --from-step <n> [--app-version <version>]";
+  durablegres signal <workflow-id> <topic> '<json>' [message-id]
+  durablegres list [--waiting | --by-version]
+  durablegres cancel <workflow-id>
+  durablegres export <workflow-id>
+  durablegres fork <workflow-id> --from-step <n> [--app-version <version>]";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://postgres:pg@localhost:5432/postgres".to_string());
-    let pool = durable::connect(&url).await?;
+    let pool = durablegres::connect(&url).await?;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
 

@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use durable::{
+use durablegres::{
     queue,
     registry::Registry,
     worker::{self, WorkerConfig},
@@ -19,7 +19,7 @@ use uuid::Uuid;
 async fn setup() -> anyhow::Result<(PgPool, String)> {
     let url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://postgres:pg@localhost/postgres".into());
-    let pool = durable::connect(&url).await?;
+    let pool = durablegres::connect(&url).await?;
     Ok((pool, format!("test-lease-{}", Uuid::new_v4())))
 }
 

@@ -14,13 +14,13 @@ docker start "$container" >/dev/null
 until docker exec "$container" pg_isready -U postgres -q; do sleep 0.5; done
 trap 'docker exec "$container" dropdb -U postgres --force --if-exists "$db"' EXIT
 
-cargo build -q --release -p durable-bench
+cargo build -q --release -p durablegres-bench
 mkdir -p "$out"
 
 {
   echo "commit: $(git rev-parse --short HEAD)$(git diff --quiet HEAD || echo ' with local changes')"
   echo "poll_ms: ${POLL_MS:-engine default}"
-  echo "dbos: $(cargo tree -p durable-bench --depth 1 --prefix none | sed -n 's/^dbos //p')"
+  echo "dbos: $(cargo tree -p durablegres-bench --depth 1 --prefix none | sed -n 's/^dbos //p')"
   echo "os: $(uname -sr)"
   echo "cpu: $(lscpu | sed -n 's/^Model name: *//p') ($(nproc) threads)"
   echo "memory: $(free -h | awk '/^Mem:/ {print $2}')"
@@ -38,7 +38,7 @@ for steps in $step_counts; do
       for engine in $engines; do
         docker exec "$container" createdb -U postgres "$db"
         if line="$(DATABASE_URL="postgres://postgres:pg@localhost:5432/$db" ENGINE="$engine" \
-          STEPS="$steps" RATE="$rate" "${CARGO_TARGET_DIR:-target}/release/durable-bench")"; then
+          STEPS="$steps" RATE="$rate" "${CARGO_TARGET_DIR:-target}/release/durablegres-bench")"; then
           echo "$line" | tee -a "$out/runs.csv"
         else
           echo "failed: engine=$engine steps=$steps rate=$rate" | tee -a "$out/failures.txt" >&2

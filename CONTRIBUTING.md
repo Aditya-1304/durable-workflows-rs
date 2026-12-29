@@ -41,4 +41,4 @@ cargo test --features failpoints --test crash_points random -- --ignored --nocap
 
 ## Changing workflow code
 
-`tests/replay.rs` replays the journals in `tests/fixtures`. If it fails, your change would break running workflows: guard it with `ctx.patched`. To record a new journal, run `durable export <workflow-id>`.
+`tests/replay.rs` replays the journals in `tests/fixtures`. If it fails, your change would break running workflows: guard it with `ctx.patched`. To record a new journal, run `durablegres export <workflow-id>`.

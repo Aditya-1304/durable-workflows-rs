@@ -1,6 +1,6 @@
 use std::sync::OnceLock;
 
-use durable::{ctx::WorkflowCtx, executor, registry::Registry};
+use durablegres::{ctx::WorkflowCtx, executor, registry::Registry};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
@@ -59,7 +59,7 @@ async fn wallet_workflow(ctx: &mut WorkflowCtx, debit: Debit) -> anyhow::Result<
 async fn main() -> anyhow::Result<()> {
     let url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://postgres:pg@localhost:5432/postgres".to_string());
-    let pool = durable::connect(&url).await?;
+    let pool = durablegres::connect(&url).await?;
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS ledger (
            id BIGSERIAL PRIMARY KEY, order_id TEXT NOT NULL, amount_cents BIGINT NOT NULL)",

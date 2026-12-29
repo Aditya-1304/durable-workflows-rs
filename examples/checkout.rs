@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use tokio::signal::unix::{SignalKind, signal};
 
-use durable::{
+use durablegres::{
     queue::{self, EnqueueOptions},
     version,
     worker::{self, WorkerConfig},
@@ -16,7 +16,7 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
     let url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://postgres:pg@localhost:5432/postgres".to_string());
-    let pool = durable::connect(&url).await?;
+    let pool = durablegres::connect(&url).await?;
     let app_version = std::env::var("APP_VERSION").unwrap_or_else(|_| version::DEFAULT.to_string());
 
     match std::env::args().nth(1).as_deref() {

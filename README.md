@@ -1,15 +1,15 @@
-# durable: Postgres-Native Durable Execution for Rust
+# durablegres: Postgres-Native Durable Execution for Rust
 
 #### [Design](docs/design.md) • [Guarantees](docs/guarantees.md) • [Crash report](docs/crash-report.md) • [Benchmarks](docs/benchmarks.md) • [Examples](examples) • [Contributing](CONTRIBUTING.md)
 
 ---
 
 > [!NOTE]
-> durable is pre-release and not published on crates.io. APIs and the database schema may change.
+> durablegres is pre-release and not published on crates.io. APIs and the database schema may change.
 
-## What is durable?
+## What is durablegres?
 
-durable is a Rust library for writing workflows that survive crashes and restarts. It needs only Postgres: there is no separate server or orchestrator.
+durablegres is a Rust library for writing workflows that survive crashes and restarts. It needs only Postgres: there is no separate server or orchestrator.
 
 Each step of a workflow is checkpointed in Postgres. When a process dies, another worker runs the workflow again from the top, answers finished steps from their checkpoints and continues from the first unfinished one.
 
@@ -26,7 +26,7 @@ async fn order(ctx: &mut WorkflowCtx, id: u32) -> anyhow::Result<()> {
 ```
 
 ```rust
-let pool = durable::connect(&database_url).await?;
+let pool = durablegres::connect(&database_url).await?;
 
 let mut registry = Registry::new();
 registry.register("order", |ctx, id: u32| Box::pin(order(ctx, id)));
@@ -73,19 +73,19 @@ To use the library in your own project:
 
 ```toml
 [dependencies]
-durable = { git = "https://github.com/Aditya-1304/durable-workflows-rs" }
+durablegres = { git = "https://github.com/Aditya-1304/durable-workflows-rs" }
 ```
 
-Migrations run when you call `durable::connect`.
+Migrations run when you call `durablegres::connect`.
 
 ## CLI
 
 ```sh
-cargo run --bin durable -- list [--waiting | --by-version]
-cargo run --bin durable -- signal <workflow-id> <topic> '<json>' [message-id]
-cargo run --bin durable -- cancel <workflow-id>
-cargo run --bin durable -- export <workflow-id>
-cargo run --bin durable -- fork <workflow-id> --from-step <n> [--app-version <version>]
+cargo run --bin durablegres -- list [--waiting | --by-version]
+cargo run --bin durablegres -- signal <workflow-id> <topic> '<json>' [message-id]
+cargo run --bin durablegres -- cancel <workflow-id>
+cargo run --bin durablegres -- export <workflow-id>
+cargo run --bin durablegres -- fork <workflow-id> --from-step <n> [--app-version <version>]
 ```
 
 The CLI reads `DATABASE_URL`, which defaults to `postgres://postgres:pg@localhost:5432/postgres`.
@@ -104,7 +104,6 @@ The CLI reads `DATABASE_URL`, which defaults to `postgres://postgres:pg@localhos
 - Workflow code must be deterministic.
 - Postgres is a single point of failure.
 - There is no dashboard, metrics, scheduling or rate limiting.
-- There are no published benchmarks.
 
 ## License
 

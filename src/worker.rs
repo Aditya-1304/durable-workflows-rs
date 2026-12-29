@@ -13,7 +13,7 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
-    batch::Batcher,
+    batch::{Batcher, StartWrite},
     executor,
     failpoint::crash_point,
     notify,
@@ -148,7 +148,7 @@ impl Worker {
         opts: EnqueueOptions,
     ) -> anyhow::Result<Uuid> {
         let Inner { pool, config, .. } = &*self.0;
-        let id = opts.id.unwrap_or_else(Uuid::new_v4);
+        let id = opts.id.unwrap_or_else(Uuid::now_v7);
         let app_version = opts
             .app_version
             .unwrap_or_else(|| config.app_version.clone());
@@ -185,33 +185,38 @@ impl Worker {
 
         let (saved, receiver) = oneshot::channel();
         let (pool, registry) = (inner.pool.clone(), inner.registry.clone());
-        let (config, running) = (inner.config.clone(), inner.running.clone());
-        let work = Claimed {
+        let running = inner.running.clone();
+        let start = Arc::new(StartWrite {
             id,
             name: name.to_string(),
             input: input.clone(),
-            epoch: executor::FIRST_EPOCH,
-            parent_id: None,
-        };
+            priority,
+            queue: inner.config.queue.clone(),
+            executor_id: inner.config.executor_id.clone(),
+            lease: inner.config.lease,
+            app_version: inner.config.app_version.clone(),
+        });
 
         tasks.spawn(async move {
             let _permit = permit;
-            let inserted = queue::insert_running(
-                &pool,
-                id,
-                &work.name,
-                &work.input,
-                priority,
-                &config.queue,
-                &config.executor_id,
-                config.lease,
-                &config.app_version,
-            )
-            .await;
+            let inserted = if batcher.start(&start).await {
+                Ok(true)
+            } else {
+                queue::insert_running(&pool, &start).await
+            };
             let is_new = matches!(inserted, Ok(true));
-            let _tracked = is_new.then(|| Tracked::new(&running, (id, work.epoch)));
+            crash_point!("start.after_commit", is_new);
+            let _tracked = is_new.then(|| Tracked::new(&running, (id, executor::FIRST_EPOCH)));
             let _ = saved.send(inserted.map(drop));
             if is_new {
+                let work = Claimed {
+                    id,
+                    name: start.name.clone(),
+                    input: start.input.clone(),
+                    epoch: executor::FIRST_EPOCH,
+                    parent_id: None,
+                };
+                drop(start);
                 execute(pool, registry, batcher, work).await;
             }
         });

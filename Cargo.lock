@@ -413,7 +413,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
 
 [[package]]
-name = "durable"
+name = "durablegres"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -432,12 +432,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "durable-bench"
+name = "durablegres-bench"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "dbos",
- "durable",
+ "durablegres",
  "hdrhistogram",
  "serde_json",
  "sqlx",

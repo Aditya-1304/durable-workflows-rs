@@ -6,20 +6,21 @@ The engine was crashed at every [failpoint](invariants.md#failpoints) and under 
 
 | Layer | Runs | Passed |
 |-------|------|--------|
-| Failpoint matrix | 120 | 120 |
+| Failpoint matrix | 165 | 165 |
 | Random kills and pauses | 1,000 | 1,000 |
 
-Tested on commit `2218400` with the uncommitted harness changes and the fix below.
+Tested on 29 December 2026, on the engine as benchmarked in [Benchmarks](benchmarks.md).
 
 No engine bug was found in these scenarios. One bug was found in the fake payment service.
 
 ## Failpoint matrix
 
-Ten failpoints, four scenarios, crashing on the first, second and third hit. In 71 cases the crash fired. In the other 49 the workflow finished before reaching that hit, and the invariants held there too.
+Eleven failpoints, five scenarios, crashing on the first, second and third hit. In 84 cases the crash fired. In the other 81 the workflow finished before reaching that hit, and the invariants held there too.
 
 | Failpoint | Scenario | Crashes | Invariants passed | Bug found |
 |-----------|----------|---------|-------------------|-----------|
 | `checkpoint.after_commit_before_return` | approval | 3 | 3 | None |
+| `checkpoint.after_commit_before_return` | direct | 3 | 3 | None |
 | `checkpoint.after_commit_before_return` | fanout | 3 | 3 | None |
 | `checkpoint.after_commit_before_return` | order | 3 | 3 | None |
 | `checkpoint.after_commit_before_return` | trip | 3 | 3 | None |
@@ -29,22 +30,27 @@ Ten failpoints, four scenarios, crashing on the first, second and third hit. In 
 | `claim.after_commit` | order | 1 | 1 | None |
 | `claim.after_commit` | trip | 1 | 1 | None |
 | `complete.before_status` | approval | 1 | 1 | None |
+| `complete.before_status` | direct | 1 | 1 | None |
 | `complete.before_status` | fanout | 3 | 3 | None |
 | `complete.before_status` | order | 1 | 1 | None |
 | `complete.before_status` | trip | 1 | 1 | None |
 | `heartbeat.before` | approval | 3 | 3 | None |
-| `heartbeat.before` | fanout | 3 | 3 | None |
+| `heartbeat.before` | direct | 3 | 3 | None |
+| `heartbeat.before` | fanout | 2 | 2 | None |
 | `heartbeat.before` | order | 3 | 3 | None |
 | `heartbeat.before` | trip | 3 | 3 | None |
 | `recv.after_consume_before_commit` | approval | 1 | 1 | None |
 | `recv.after_consume_before_commit` | fanout | 3 | 3 | None |
 | `saga.after_compensation_run` | trip | 3 | 3 | None |
 | `sleep.after_record_before_suspend` | approval | 1 | 1 | None |
+| `start.after_commit` | direct | 1 | 1 | None |
 | `step.after_run_before_checkpoint` | approval | 2 | 2 | None |
+| `step.after_run_before_checkpoint` | direct | 3 | 3 | None |
 | `step.after_run_before_checkpoint` | fanout | 3 | 3 | None |
 | `step.after_run_before_checkpoint` | order | 3 | 3 | None |
 | `step.after_run_before_checkpoint` | trip | 3 | 3 | None |
 | `step.before_run` | approval | 2 | 2 | None |
+| `step.before_run` | direct | 3 | 3 | None |
 | `step.before_run` | fanout | 3 | 3 | None |
 | `step.before_run` | order | 3 | 3 | None |
 | `step.before_run` | trip | 3 | 3 | None |
@@ -55,8 +61,9 @@ Each run starts three workers on one scenario. At random moments a worker is kil
 
 | Run | Passed | Kills | Pauses | Lease reaps |
 |-----|--------|-------|--------|-------------|
-| Before the fix | 977 / 1,000 | 1,991 | 682 | 441 |
-| After the fix | 1,000 / 1,000 | 2,055 | 631 | 436 |
+| 28 December, before the fix below | 977 / 1,000 | 1,991 | 682 | 441 |
+| 28 December, after the fix | 1,000 / 1,000 | 2,055 | 631 | 436 |
+| 29 December, current engine | 1,000 / 1,000 | 1,529 | 503 | 342 |
 
 ## Bug: idempotency key stuck in progress
 

@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{Context, ensure};
-use durable::{queue, signal};
+use durablegres::{queue, signal};
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, PgPool};
 use tokio::{
@@ -413,7 +413,7 @@ async fn prepare(
     scenario: Scenario,
 ) -> anyhow::Result<(Env, Uuid)> {
     let url = format!("{}/{database}", base.rsplit_once('/').context("bad url")?.0);
-    let pool = durable::connect(&url).await?;
+    let pool = durablegres::connect(&url).await?;
     sqlx::raw_sql(include_str!("crash/audit.sql"))
         .execute(&pool)
         .await?;

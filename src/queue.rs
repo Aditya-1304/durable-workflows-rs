@@ -4,7 +4,7 @@ use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::{child, failpoint::crash_point, notify, version};
+use crate::{batch::StartWrite, child, failpoint::crash_point, notify, version};
 
 #[derive(Debug, Clone, Default)]
 pub struct EnqueueOptions {
@@ -20,7 +20,7 @@ pub async fn enqueue(
     input: Value,
     opts: EnqueueOptions,
 ) -> anyhow::Result<Uuid> {
-    let id = opts.id.unwrap_or_else(Uuid::new_v4);
+    let id = opts.id.unwrap_or_else(Uuid::now_v7);
 
     let inserted = sqlx::query(
         "INSERT INTO workflows (id, name, input, status, queue_name, priority, app_version)
@@ -63,7 +63,7 @@ pub async fn claim(
 ) -> anyhow::Result<Vec<Claimed>> {
     let claimed = sqlx::query_as::<_, Claimed>(
         "WITH picked AS MATERIALIZED (
-             SELECT id FROM workflows
+             SELECT id, epoch FROM workflows
              WHERE status = 'ENQUEUED' AND queue_name = $2 AND app_version = $5
                AND (not_before IS NULL OR not_before <= now())
              ORDER BY priority, created_at
@@ -78,7 +78,7 @@ pub async fn claim(
              lease_expires_at = now() + make_interval(secs => $4),
              updated_at = now()
          FROM picked
-         WHERE w.id = picked.id
+         WHERE w.id = picked.id AND picked.epoch + 0 BETWEEN 0 AND 9223372036854775807
          RETURNING w.id, w.name, w.input, w.epoch, w.parent_id",
     )
     .bind(executor_id)
@@ -93,39 +93,25 @@ pub async fn claim(
     Ok(claimed)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn insert_running(
-    pool: &PgPool,
-    id: Uuid,
-    name: &str,
-    input: &Value,
-    priority: i32,
-    queue: &str,
-    executor_id: &str,
-    lease: Duration,
-    app_version: &str,
-) -> anyhow::Result<bool> {
+pub(crate) async fn insert_running(pool: &PgPool, start: &StartWrite) -> anyhow::Result<bool> {
     let inserted = sqlx::query(
         "INSERT INTO workflows (id, name, input, status, queue_name, priority, app_version,
                                 executor_id, epoch, lease_expires_at)
          VALUES ($1, $2, $3, 'RUNNING', $4, $5, $6, $7, 1, now() + make_interval(secs => $8))
          ON CONFLICT (id) DO NOTHING",
     )
-    .bind(id)
-    .bind(name)
-    .bind(input)
-    .bind(queue)
-    .bind(priority)
-    .bind(app_version)
-    .bind(executor_id)
-    .bind(lease.as_secs_f64())
+    .bind(start.id)
+    .bind(&start.name)
+    .bind(&start.input)
+    .bind(&start.queue)
+    .bind(start.priority)
+    .bind(&start.app_version)
+    .bind(&start.executor_id)
+    .bind(start.lease.as_secs_f64())
     .execute(pool)
     .await?
-    .rows_affected()
-        == 1;
-
-    crash_point!("start.after_commit", inserted);
-    Ok(inserted)
+    .rows_affected();
+    Ok(inserted == 1)
 }
 
 pub async fn release(pool: &PgPool, id: Uuid, epoch: i64) -> anyhow::Result<()> {
@@ -165,7 +151,7 @@ pub async fn reap(pool: &PgPool, app_version: &str) -> anyhow::Result<u64> {
     let queues: Vec<String> = sqlx::query_scalar(
         "UPDATE workflows
          SET status = 'ENQUEUED', executor_id = NULL, lease_expires_at = NULL, updated_at = now()
-         WHERE status = 'RUNNING' AND lease_expires_at < now() AND app_version = $1
+         WHERE left(status, 7) = 'RUNNING' AND lease_expires_at < now() AND app_version = $1
          RETURNING queue_name",
     )
     .bind(app_version)
@@ -182,7 +168,7 @@ pub async fn release_owned(pool: &PgPool, executor_id: &str) -> anyhow::Result<u
     let queues: Vec<String> = sqlx::query_scalar(
         "UPDATE workflows
          SET status = 'ENQUEUED', executor_id = NULL, lease_expires_at = NULL, updated_at = now()
-         WHERE status = 'RUNNING' AND executor_id = $1
+         WHERE left(status, 7) = 'RUNNING' AND executor_id = $1
          RETURNING queue_name",
     )
     .bind(executor_id)
@@ -269,7 +255,7 @@ pub async fn fork(
         "cannot fork from step {from_step}: a child started before it reports only to the original"
     );
 
-    let id = Uuid::new_v4();
+    let id = Uuid::now_v7();
 
     let queue: String = sqlx::query_scalar(
         "INSERT INTO workflows (id, name, input, status, queue_name, priority, app_version, epoch)

@@ -38,7 +38,7 @@ wait_for() {
   exit 1
 }
 
-cargo build -q --bin durable --example checkout
+cargo build -q --bin durablegres --example checkout
 target="${CARGO_TARGET_DIR:-target}/debug"
 checkout="$target/examples/checkout"
 
@@ -76,7 +76,7 @@ if [[ -n "${EXPORT_DIR:-}" ]]; then
   for pair in "v1 <" "v2 >"; do
     read -r label op <<<"$pair"
     id="$(sql "SELECT id FROM workflows WHERE created_at $op '$cutoff' LIMIT 1")"
-    "$target/durable" export "$id" >"$EXPORT_DIR/checkout_$label.json"
+    "$target/durablegres" export "$id" >"$EXPORT_DIR/checkout_$label.json"
   done
 fi
 old="$(sql "SELECT id FROM workflows WHERE created_at < '$cutoff' LIMIT 1")"
@@ -90,7 +90,7 @@ wait_for "SELECT count(*) FROM workflows WHERE app_version = 'v2' AND status = '
 expect "v1 workflows untouched" "SELECT count(*) FROM workflows WHERE app_version = 'v1' AND status = 'ENQUEUED' AND epoch = 0" 3
 
 echo "=== 3. fork a finished run from step 1 onto v2"
-fork="$("$target/durable" fork "$old" --from-step 1 --app-version v2 | tail -n 1)"
+fork="$("$target/durablegres" fork "$old" --from-step 1 --app-version v2 | tail -n 1)"
 wait_for "SELECT status FROM workflows WHERE id = '$fork'" SUCCESS
 expect "fork reused reserve, then ran the new code" \
   "SELECT string_agg(name, ',' ORDER BY step_id) FROM steps WHERE workflow_id = '$fork'" \

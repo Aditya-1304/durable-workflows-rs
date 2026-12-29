@@ -1,9 +1,9 @@
 use std::time::Duration;
 
-use durable::retry::StepOptions;
+use durablegres::retry::StepOptions;
 
-use durable::replay::{self, ReplayOutcome};
-use durable::{ctx::WorkflowCtx, executor, registry::Registry};
+use durablegres::replay::{self, ReplayOutcome};
+use durablegres::{ctx::WorkflowCtx, executor, registry::Registry};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
@@ -83,7 +83,7 @@ async fn charge(
     if status.is_success() {
         Ok(body["charge_id"].as_str().unwrap_or_default().to_string())
     } else if status.is_client_error() && status != reqwest::StatusCode::CONFLICT {
-        Err(durable::retry::permanent(format!(
+        Err(durablegres::retry::permanent(format!(
             "payment rejected ({status}): {body}"
         )))
     } else {
@@ -96,7 +96,7 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
     let url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://postgres:pg@localhost:5432/postgres".to_string());
-    let pool = durable::connect(&url).await?;
+    let pool = durablegres::connect(&url).await?;
 
     let mut registry = Registry::new();
     registry.register("order", |ctx, order: Order| {

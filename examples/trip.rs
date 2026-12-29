@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
-use durable::{
+use durablegres::{
     ctx::WorkflowCtx,
     executor, queue,
     registry::Registry,
@@ -97,7 +97,7 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
     let url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://postgres:pg@localhost:5432/postgres".to_string());
-    let pool = durable::connect(&url).await?;
+    let pool = durablegres::connect(&url).await?;
 
     let mut registry = Registry::new();
     registry.register("trip", |ctx, failing: String| Box::pin(trip(ctx, failing)));

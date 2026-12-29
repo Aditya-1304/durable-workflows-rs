@@ -7,7 +7,7 @@ use dbos::{
     Client, ClientConfig, ClientConnection, ClientDatabase, Config, DBOS, EnqueueOptions,
     QueueConflict, QueueOptions, StartOptions, WorkflowRef,
 };
-use durable::{
+use durablegres::{
     ctx::WorkflowCtx,
     queue,
     registry::Registry,
@@ -19,7 +19,6 @@ use sqlx::PgPool;
 use tokio::{sync::oneshot, task::JoinHandle};
 use uuid::Uuid;
 
-pub const GENERATOR_CONNECTIONS: u32 = 8;
 const QUEUE: &str = "bench";
 const WORKFLOW: &str = "noop";
 
@@ -30,6 +29,9 @@ pub struct Settings {
     pub concurrency: usize,
     pub pool_size: u32,
     pub poll: Option<Duration>,
+    pub workers: u32,
+    pub enqueue_pool: u32,
+    pub payload: usize,
 }
 
 pub enum Engine {
@@ -87,7 +89,8 @@ async fn durable_noop(
 ) -> anyhow::Result<()> {
     for _ in 0..step_count(&input) {
         let started = Instant::now();
-        ctx.step("noop", || async { Ok(()) }).await?;
+        let output = &input["data"];
+        ctx.step("noop", || async { Ok(output.clone()) }).await?;
         record(&input, started, &latencies);
     }
     Ok(())
@@ -96,7 +99,8 @@ async fn durable_noop(
 async fn dbos_noop(input: Value, latencies: Latencies) -> dbos::Result<()> {
     for _ in 0..step_count(&input) {
         let started = Instant::now();
-        dbos::step("noop", || async { Ok(()) }).await?;
+        let output = &input["data"];
+        dbos::step("noop", || async { Ok(output.clone()) }).await?;
         record(&input, started, &latencies);
     }
     Ok(())
@@ -122,7 +126,7 @@ impl Engine {
                 Self::dbos_queue(settings, latencies, options).await
             }
             "dbos-direct" => {
-                let connections = settings.pool_size + 1 + GENERATOR_CONNECTIONS;
+                let connections = settings.pool_size + 1 + settings.enqueue_pool;
                 let (dbos, workflow) = launch(settings, connections, latencies).await?;
                 Ok(Self::DbosDirect { workflow, dbos })
             }
@@ -135,11 +139,11 @@ impl Engine {
         latencies: Latencies,
         direct: bool,
     ) -> anyhow::Result<Self> {
-        let connections = settings.pool_size + if direct { GENERATOR_CONNECTIONS } else { 0 };
-        let options = durable::pool_options().max_connections(connections);
-        let pool = durable::connect_with(&settings.url, options).await?;
-        let generator = durable::pool_options()
-            .max_connections(GENERATOR_CONNECTIONS)
+        let connections = settings.pool_size + if direct { settings.enqueue_pool } else { 0 };
+        let options = durablegres::pool_options().max_connections(connections);
+        let pool = durablegres::connect_with(&settings.url, options).await?;
+        let generator = durablegres::pool_options()
+            .max_connections(settings.enqueue_pool)
             .connect(&settings.url)
             .await?;
 
@@ -181,7 +185,7 @@ impl Engine {
             .await?;
 
         let mut database = ClientDatabase::new(&settings.url);
-        database.max_connections = GENERATOR_CONNECTIONS;
+        database.max_connections = settings.enqueue_pool;
         let mut config = ClientConfig::new(&settings.url);
         config.app_name = Some("bench".to_string());
         config.connection = ClientConnection::Database(database);
@@ -249,6 +253,7 @@ async fn launch(
 ) -> anyhow::Result<(DBOS, WorkflowRef<Value, ()>)> {
     let mut config = Config::new("bench", &settings.url);
     config.app_version = Some("bench".to_string());
+    config.executor_id = Some(Uuid::new_v4().to_string());
     config.max_connections = connections;
     let dbos = DBOS::new(config);
     let workflow = dbos.register_workflow(WORKFLOW, move |input: Value| {

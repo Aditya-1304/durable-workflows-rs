@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use durable::{
+use durablegres::{
     queue,
     registry::Registry,
     worker::{self, WorkerConfig},
@@ -22,7 +22,7 @@ static PEAK: AtomicUsize = AtomicUsize::new(0);
 async fn two_workers_drain_a_queue() -> anyhow::Result<()> {
     let url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://postgres:pg@localhost/postgres".into());
-    let pool = durable::connect(&url).await?;
+    let pool = durablegres::connect(&url).await?;
     let name = format!("test-worker-{}", Uuid::new_v4());
 
     let mut registry = Registry::new();
@@ -108,7 +108,7 @@ async fn two_workers_drain_a_queue() -> anyhow::Result<()> {
 async fn idle_worker_is_woken_without_polling() -> anyhow::Result<()> {
     let url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://postgres:pg@localhost/postgres".into());
-    let pool = durable::connect(&url).await?;
+    let pool = durablegres::connect(&url).await?;
     let name = Uuid::new_v4().to_string();
 
     let mut registry = Registry::new();
@@ -151,7 +151,7 @@ async fn idle_worker_is_woken_without_polling() -> anyhow::Result<()> {
 async fn a_lost_lease_fences_only_its_own_workflow() -> anyhow::Result<()> {
     let url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://postgres:pg@localhost/postgres".into());
-    let pool = durable::connect(&url).await?;
+    let pool = durablegres::connect(&url).await?;
     let name = Uuid::new_v4().to_string();
     let gate = Arc::new(Semaphore::new(0));
 

@@ -1,5 +1,5 @@
 use anyhow::Context;
-use durable::fixture::{self, Fixture};
+use durablegres::fixture::{self, Fixture};
 
 #[path = "../examples/shared/checkout.rs"]
 mod checkout;
@@ -8,7 +8,7 @@ mod checkout;
 async fn recorded_journals_still_replay() -> anyhow::Result<()> {
     let url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://postgres:pg@localhost/postgres".into());
-    let pool = durable::connect(&url).await?;
+    let pool = durablegres::connect(&url).await?;
     let registry = checkout::registry(true);
 
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");

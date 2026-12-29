@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use durable::{
+use durablegres::{
     queue,
     registry::Registry,
     signal,
@@ -46,7 +46,7 @@ impl Worker {
 async fn setup() -> anyhow::Result<(PgPool, String)> {
     let url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://postgres:pg@localhost/postgres".into());
-    let pool = durable::connect(&url).await?;
+    let pool = durablegres::connect(&url).await?;
     Ok((pool, format!("test-timers-signals-{}", Uuid::new_v4())))
 }
 
@@ -415,7 +415,7 @@ async fn cli_sends_signals_and_lists_waiting() -> anyhow::Result<()> {
     wait_count(&pool, &name, "ENQUEUED", Some("recv:approval"), 1, limit).await?;
 
     let cli = async |args: &[&str]| -> anyhow::Result<String> {
-        let out = Command::new(env!("CARGO_BIN_EXE_durable"))
+        let out = Command::new(env!("CARGO_BIN_EXE_durablegres"))
             .args(args)
             .output()
             .await?;
@@ -510,7 +510,7 @@ async fn ten_thousand_sleepers_use_flat_memory() -> anyhow::Result<()> {
     .bind(secs as i64)
     .bind(&name)
     .bind(SLEEPERS)
-    .bind(durable::version::DEFAULT)
+    .bind(durablegres::version::DEFAULT)
     .execute(&pool)
     .await?;
 

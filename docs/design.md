@@ -1,6 +1,6 @@
 # Design
 
-durable is a library. Your application is the worker, and workers coordinate only through Postgres.
+durablegres is a library. Your application is the worker, and workers coordinate only through Postgres.
 
 ## Journal and replay
 
@@ -37,7 +37,15 @@ Heartbeats extend the lease. When a lease expires, a reaper returns the workflow
 | Heartbeat | 10 s |
 | Reaper interval | 15 s |
 
-Set the pool size with `durable::connect_with(url, durable::pool_options().max_connections(n))`. `pool_options` checks a connection before use only if it has been idle for a second, which saves a round trip per query. Steps wait for a free connection, so busy workers benefit from a larger pool, within Postgres's `max_connections`.
+Set the pool size with `durablegres::connect_with(url, durablegres::pool_options().max_connections(n))`. `pool_options` checks a connection before use only if it has been idle for a second, which saves a round trip per query. Steps wait for a free connection, so busy workers benefit from a larger pool, within Postgres's `max_connections`.
+
+## Batched writes
+
+Under load, a worker groups writes from different workflows into one transaction. This covers direct starts, step results and final statuses, up to 128 rows each. Nothing waits for a batch to fill: a writer takes whatever is queued, so at low load a batch holds one row.
+
+A step still returns only after its result is committed. Each row is checked against its own workflow's epoch, so a lost lease rejects that row and not the rest. A rejected or failed row is retried on its own to get its exact error.
+
+`transaction` steps, workflows with a parent and all other operations use their own transactions.
 
 ## Wake-ups
 
@@ -61,5 +69,7 @@ Each workflow records an `app_version`, and only workers with the same version c
 | `steps` | The journal |
 | `notifications` | Signals sent to workflows |
 | `workflow_events` | Values published by workflows |
+
+Partial indexes on queued and running workflows keep claims and lease checks fast as finished workflows accumulate.
 
 The schema is in [`migrations`](../migrations).

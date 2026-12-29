@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use serde_json::Value;
 use sqlx::PgPool;
@@ -7,6 +7,8 @@ use tokio::{
     task::JoinSet,
 };
 use uuid::Uuid;
+
+use crate::executor::FIRST_EPOCH;
 
 const MAX_BATCH: usize = 128;
 const WRITERS: usize = 4;
@@ -30,6 +32,17 @@ pub(crate) struct FinalWrite {
     pub error: Option<String>,
 }
 
+pub(crate) struct StartWrite {
+    pub id: Uuid,
+    pub name: String,
+    pub input: Value,
+    pub priority: i32,
+    pub queue: String,
+    pub executor_id: String,
+    pub lease: Duration,
+    pub app_version: String,
+}
+
 struct Job<T> {
     write: Arc<T>,
     saved: oneshot::Sender<bool>,
@@ -39,6 +52,7 @@ type Inbox<T> = Arc<Mutex<mpsc::UnboundedReceiver<Job<T>>>>;
 
 #[derive(Clone)]
 pub(crate) struct Batcher {
+    starts: mpsc::UnboundedSender<Job<StartWrite>>,
     steps: mpsc::UnboundedSender<Job<StepWrite>>,
     finals: mpsc::UnboundedSender<Job<FinalWrite>>,
 }
@@ -54,9 +68,14 @@ trait Write: Send + Sync + 'static {
 impl Batcher {
     pub fn spawn(pool: &PgPool, tasks: &mut JoinSet<()>) -> Self {
         Self {
+            starts: spawn_writers(pool, tasks),
             steps: spawn_writers(pool, tasks),
             finals: spawn_writers(pool, tasks),
         }
+    }
+
+    pub async fn start(&self, write: &Arc<StartWrite>) -> bool {
+        submit(&self.starts, write).await
     }
 
     pub async fn step(&self, write: &Arc<StepWrite>) -> bool {
@@ -100,6 +119,45 @@ async fn write_batches<T: Write>(pool: PgPool, inbox: Inbox<T>) {
         for job in jobs.drain(..) {
             let _ = job.saved.send(saved.contains(&job.write.key()));
         }
+    }
+}
+
+impl Write for StartWrite {
+    fn key(&self) -> (Uuid, i64) {
+        (self.id, FIRST_EPOCH)
+    }
+
+    async fn save(pool: &PgPool, writes: &[Arc<Self>]) -> sqlx::Result<Vec<(Uuid, i64)>> {
+        let ids: Vec<_> = writes.iter().map(|w| w.id).collect();
+        let names: Vec<_> = writes.iter().map(|w| w.name.as_str()).collect();
+        let inputs: Vec<_> = writes.iter().map(|w| &w.input).collect();
+        let priorities: Vec<_> = writes.iter().map(|w| w.priority).collect();
+        let queues: Vec<_> = writes.iter().map(|w| w.queue.as_str()).collect();
+        let executors: Vec<_> = writes.iter().map(|w| w.executor_id.as_str()).collect();
+        let leases: Vec<_> = writes.iter().map(|w| w.lease.as_secs_f64()).collect();
+        let versions: Vec<_> = writes.iter().map(|w| w.app_version.as_str()).collect();
+
+        sqlx::query_as(
+            "INSERT INTO workflows (id, name, input, status, priority, queue_name, executor_id,
+                                    lease_expires_at, app_version, epoch)
+             SELECT id, name, input, 'RUNNING', priority, queue, executor,
+                    now() + make_interval(secs => lease), version, 1
+             FROM unnest($1::uuid[], $2::text[], $3::jsonb[], $4::int[], $5::text[], $6::text[],
+                         $7::float8[], $8::text[])
+                 AS i (id, name, input, priority, queue, executor, lease, version)
+             ON CONFLICT (id) DO NOTHING
+             RETURNING id, epoch",
+        )
+        .bind(ids)
+        .bind(names)
+        .bind(inputs)
+        .bind(priorities)
+        .bind(queues)
+        .bind(executors)
+        .bind(leases)
+        .bind(versions)
+        .fetch_all(pool)
+        .await
     }
 }
 
@@ -181,7 +239,7 @@ impl Write for FinalWrite {
                                THEN NULL ELSE i.status END,
                  output = i.output, error = i.error, updated_at = now()
              FROM input i JOIN owner o ON o.id = i.workflow_id AND o.epoch = i.epoch
-             WHERE w.id = o.id AND o.epoch BETWEEN 0 AND 9223372036854775807
+             WHERE w.id = o.id AND o.epoch + 0 BETWEEN 0 AND 9223372036854775807
              RETURNING w.id, w.epoch",
         )
         .bind(ids)

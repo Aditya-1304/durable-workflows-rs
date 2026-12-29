@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use durable::{ctx::WorkflowCtx, registry::Registry};
+use durablegres::{ctx::WorkflowCtx, registry::Registry};
 
 async fn checkout(ctx: &mut WorkflowCtx, order: u32, fraud_check: bool) -> anyhow::Result<u32> {
     ctx.step("reserve", || async { Ok(()) }).await?;
