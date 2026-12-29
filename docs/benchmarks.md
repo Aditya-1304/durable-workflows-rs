@@ -13,8 +13,9 @@ Each figure is the median of three runs. For latency, a speedup above 1 means du
 | Queue, no steps, 1 worker | 15,978/s or more | 4,320/s | **3.70x** |
 | Queue, no steps, 4 workers | 11,636/s | 4,649/s | **2.50x** |
 | Direct start, no steps, highest rate sustained in every run | 20,000/s or more | 5,000/s | **4.00x** |
-| 10 steps, queue | 2,025/s | 740/s | **2.74x** |
-| 10 steps, direct start | 2,146/s | 758/s | **2.83x** |
+| 10 steps, queue, overloaded | 2,025/s | 740/s | **2.74x** |
+| 10 steps, direct start, overloaded | 2,146/s | 758/s | **2.83x** |
+| 10 steps, direct start, highest rate sustained | 2,750/s | 900/s | **3.06x** |
 | 1 step at 50/s, direct start, p50 | 4.88 ms | 8.90 ms | **1.82x** |
 | 1 step at 800/s, direct start, p50 | 4.47 ms | 5.83 ms | **1.30x** |
 | 3 steps with 10 KB payloads, direct start, p50 | 9.33 ms | 13.94 ms | **1.49x** |
@@ -55,7 +56,24 @@ durablegres kept up with everything offered to one worker, so its limit there is
 
 ## Steps
 
-### Maximum throughput
+### Where latency breaks down
+
+![p99 latency against offered load for durablegres and DBOS](benchmark-knee.svg)
+
+10 steps per workflow, direct start, 64 connections. The knee is the highest rate tested at which the median run completed at least 99% of what was offered.
+
+| Engine | Offered | Completed, median | p50 | p99, median | p99 range |
+|--------|---------|-------------------|-----|-------------|-----------|
+| durablegres | 2,500/s | 2,489/s | 33 ms | 49 ms | 47 to 54 ms |
+| durablegres | **2,750/s** | 2,737/s | 37 ms | 127 ms | 104 to 223 ms |
+| durablegres | 3,000/s | 1,316/s | 2.9 s | 12.7 s | 2.8 to 13.3 s |
+| DBOS | 700/s | 698/s | 36 ms | 55 ms | 49 to 58 ms |
+| DBOS | **900/s** | 897/s | 48 ms | 60 ms | 57 to 66 ms |
+| DBOS | 1,000/s | 845/s | 3.0 s | 3.3 s | 1.8 to 8.6 s |
+
+Past the knee both engines complete less than they did just before it, because waiting work competes for the same connections. Run below the knee.
+
+### Throughput under overload
 
 10 steps per workflow, 64 connections. Both engines were offered more than they could complete: 4,000/s for durablegres and 1,600/s for DBOS.
 
@@ -104,10 +122,37 @@ Three steps per workflow at 200/s, each returning 10 KB of random text. 16 conne
 | durablegres, queue | 13.74 ms | 130, 134, 141 ms |
 | DBOS, queue, 1 ms polling | 18.64 ms | **62.7, 66.9, 126 ms** |
 
+## What limits durablegres
+
+Postgres. At 2,000 workflows/s with 10 steps each, Postgres used about 2.2 CPU cores, the worker and load generator together 0.8, and Docker's port proxy 0.7. Saving steps was about 60% of the time Postgres spent running queries.
+
+A step costs one round trip and one WAL flush, and steps from different workflows share both under load.
+
+### Effect of each optimization
+
+Each row compares the code just before and after that change, so the rows do not add up. Runs are medians of three unless noted.
+
+| Change | Workload | Before | After |
+|--------|----------|--------|-------|
+| Ownership check and step insert in one statement | 10 steps, maximum | 425/s | 560/s |
+| 64 connections instead of 16 | 10 steps, maximum | 560/s | 799/s or more |
+| Batched `NOTIFY` wake-ups instead of polling alone | 1 step at 50/s, p50 | 44.5 ms | 6.3 ms |
+| Journal read once, no connection check per query, row lock instead of row rewrite | 10 steps, maximum, one run | 688/s | 1,481/s |
+| Direct start instead of the queue | 1 step at 800/s, p50, one run | 6.5 ms | 3.9 ms |
+| Index on running workflows | Lease check with 1M finished workflows | 133 ms | 0.05 ms |
+| One cached query plan for batches | 1 step at 800/s, step p50 | 1.73 ms | 1.66 ms |
+
+- The first row is a median of five runs before and three after.
+- The index costs about 5% of maximum throughput with 10 steps.
+- Cached plans did not change maximum throughput. They halved the time Postgres spent on step saves at 200/s.
+- Grouping writes from different workflows into one commit has no row because it was not measured on its own.
+- Capping how many workflows a worker claims at once did not help. Without steps, a cap of 8 cut throughput from 16,117/s to 2,216/s. With 10 steps it made no clear difference.
+
 ## Method
 
 - **Load:** workflows arrive at a fixed rate whether or not earlier ones have finished. Latency runs from the scheduled arrival to the final status update, so stalls are not hidden. It excludes the flush of that last commit. DBOS records whole milliseconds.
 - **Runs:** three per engine, taking turns, each on a new database, with 15 s to settle and 5 s of warm-up. Measured for 10 to 45 s.
+- **Knee sweep:** measured later the same day, in two sessions, with 5 s to settle and 10 s of measurement. It includes the cached query plans. The other tables were measured just before that change.
 - **Validity:** a run fails unless exactly the expected workflows and steps are recorded. No run failed, and none was dropped.
 - **Heat:** each run waits for the CPU to cool, up to 90 s, and is repeated if the CPU throttles. None needed repeating.
 - **Limits:** 100 concurrent workflows per worker with steps and 1,000 without, except DBOS direct starts, which have no limit. Connection budgets match, except that DBOS's queue gets one extra because durablegres uses one for notifications.
@@ -119,11 +164,38 @@ Three steps per workflow at 200/s, each returning 10 KB of random text. 16 conne
 - durablegres was optimized against these workloads. DBOS was tuned only through its polling interval, concurrency and pool size.
 - Servers with many cores, and workers on separate machines, were not tested. DBOS publishes results for both.
 
-## Running it
+## Reproducing it
 
 ```sh
-ENGINES="durable durable-direct dbos dbos-1ms dbos-direct" \
-  RUNS=3 DURATION=45 STEP_COUNTS=1 RATES="50 800" ./bench/run.sh
+./bench/run.sh all
 ```
 
-Needs a Postgres container named `pg`. Results are written to `bench/results`. `STEP_COUNTS=0` runs workflows without steps. `POOL`, `CONCURRENCY`, `WORKERS`, `ENQUEUE_POOL` and `PAYLOAD` (bytes) set the rest.
+This runs every benchmark above three times and takes about two hours. It needs Docker, Python 3 and a Postgres container named `pg` on port 5432. Results, a summary and the chart are written to `bench/results`.
+
+| Suite | Section |
+|-------|---------|
+| `start`, `queue` | DBOS's own workloads |
+| `knee`, `steps` | Where latency breaks down, throughput under overload |
+| `latency`, `memory`, `payload` | Latency, latency without the drive, 10 KB payloads |
+
+Run one with `./bench/run.sh latency`. Set `RUNS` to change the number of runs. For the hardware settings used here, turn off CPU turbo first.
+
+**How well it reproduces.** The start, queue and overload suites were repeated three times later the same day, and the others once. Throughput and p50 were within 20% of the tables above, except:
+
+| Workload | Table | Repeat |
+|----------|-------|--------|
+| durablegres, start at 1,000/s, p50 | 2.17 ms | 2.92 ms |
+| durablegres, queue, 4 workers | 11,636/s | 14,059/s |
+| DBOS, queue, 1 worker | 4,320/s | 3,145/s |
+| DBOS, 10 steps, direct start, overloaded | 758/s | 602/s |
+| DBOS, 1 step at 800/s, queue, 1 ms polling, p50 | 15.86 ms | 11.86 ms |
+
+One of three DBOS repeats at 5,000 starts/s fell to 1,066/s; the other two kept up. p50 under overload and p99 vary more than this, because they depend on how long the backlog grows and on drive stalls.
+
+For other settings, run it without a suite:
+
+```sh
+ENGINES="durable dbos-direct" RUNS=3 DURATION=45 STEP_COUNTS=1 RATES="50 800" ./bench/run.sh
+```
+
+The engines are `durable` (queue), `durable-direct`, `dbos` (10 ms polling), `dbos-1ms`, `dbos-default` and `dbos-direct`. `STEP_COUNTS=0` runs workflows without steps. `POOL`, `CONCURRENCY`, `WORKERS`, `ENQUEUE_POOL`, `CLAIM_BATCH`, `PAYLOAD` (bytes) and `SETTLE` set the rest.

@@ -37,7 +37,7 @@ cargo test --features failpoints --test crash_points random -- --ignored --nocap
 
 ## Benchmarks
 
-`bench/run.sh` measures throughput and latency in a fresh database. `RATES`, `STEP_COUNTS`, `RUNS` and `DURATION` control the sweep. Run it on an idle machine.
+`bench/run.sh all` reproduces [docs/benchmarks.md](docs/benchmarks.md). `bench/run.sh` alone runs a sweep set by `RATES`, `STEP_COUNTS`, `RUNS` and `DURATION`. Run it on an idle machine.
 
 ## Changing workflow code
 
