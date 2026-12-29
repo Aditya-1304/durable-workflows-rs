@@ -36,8 +36,19 @@ Heartbeats extend the lease. When a lease expires, a reaper returns the workflow
 | Lease | 30 s |
 | Heartbeat | 10 s |
 | Reaper interval | 15 s |
+| Recoveries without progress | 20 |
 
 Set the pool size with `durablegres::connect_with(url, durablegres::pool_options().max_connections(n))`. `pool_options` checks a connection before use only if it has been idle for a second, which saves a round trip per query. Steps wait for a free connection, so busy workers benefit from a larger pool, within Postgres's `max_connections`.
+
+## Crash limit
+
+A workflow that crashes its worker would otherwise be picked up again forever. Each time a lease expires, the reaper compares the journal with the previous crash. If it has grown, the count restarts at one; if not, it goes up. After more than `WorkerConfig::max_recoveries` crashes in a row without progress, the workflow stops as `CRASHED`, and a waiting parent sees its child fail.
+
+`queue::resume` or `durablegres resume <workflow-id>` puts it back in the queue with a fresh count and its journal intact. A parent that already saw the failure does not see the later result.
+
+- Panics in workflow code count, because the lease then expires. Clean shutdowns, suspensions and database errors that release the workflow do not.
+- Workflows sharing the crashed process are counted too, so a long step next to one that crashes can also reach the limit.
+- The reaper covers every queue of its `app_version`, so give all workers of a version the same limit.
 
 ## Batched writes
 

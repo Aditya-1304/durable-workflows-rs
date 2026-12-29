@@ -8,7 +8,7 @@ The checker never asks the engine what should have happened. Each scenario decla
 
 | Id | Invariant | Check |
 |----|-----------|-------|
-| I1 | Every workflow reaches its expected final status. | No workflow is left `ENQUEUED`, `RUNNING` or `NONDETERMINISTIC`. |
+| I1 | Every workflow reaches its expected final status. | No workflow is left `ENQUEUED`, `RUNNING`, `CRASHED` or `NONDETERMINISTIC`. |
 | I2 | Each journal has the expected entries, in order, once. | Step ids start at 0 with no gaps, and names and kinds match. |
 | I3 | Each effect happens once. | One charge or booking per idempotency key, and one ledger row. |
 | I4 | A saga is fully done or fully undone. | Every booking made is live, or cancelled once. |

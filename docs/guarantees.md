@@ -5,7 +5,7 @@ These rely on Postgres keeping committed data.
 | Guarantee | Condition | Verified by |
 |-----------|-----------|-------------|
 | A checkpointed step does not run again. | The journal entry committed. | `tests/crash_points.rs` |
-| A step runs at least once. | Some worker with the workflow's version keeps running. | `tests/crash_points.rs` |
+| A step runs at least once. | Some worker with the workflow's version keeps running, and the workflow does not reach the crash limit. | `tests/crash_points.rs` |
 | An external call takes effect once. | The receiver honors the idempotency key. | `scripts/crash_test.sh`, `tests/crash_points.rs` |
 | A `tx_step` applies exactly once. | All its writes use the connection it is given. | `scripts/tx_crash_test.sh`, `tests/crash_points.rs` |
 | A worker that lost its lease cannot write to the journal. | | `tests/fencing.rs` |
@@ -13,6 +13,7 @@ These rely on Postgres keeping committed data.
 | A signal is consumed once. | The sender reuses the `message_id` when retrying. | `tests/timers_signals.rs` |
 | Sleeps survive restarts. | | `tests/timers_signals.rs` |
 | Compensation finishes after a crash. | Undo actions are idempotent. | `scripts/saga_proof.sh`, `tests/crash_points.rs` |
+| A workflow that keeps crashing its worker is stopped. | It crashes more than `max_recoveries` times in a row without a new journal entry. | `tests/recovery_limit.rs` |
 | Changed code is detected on replay. | A step's name or kind differs. | `tests/replay.rs` |
 
 ## Not guaranteed

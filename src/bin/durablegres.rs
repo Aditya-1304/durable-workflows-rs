@@ -5,6 +5,7 @@ const USAGE: &str = "usage:
   durablegres signal <workflow-id> <topic> '<json>' [message-id]
   durablegres list [--waiting | --by-version]
   durablegres cancel <workflow-id>
+  durablegres resume <workflow-id>
   durablegres export <workflow-id>
   durablegres fork <workflow-id> --from-step <n> [--app-version <version>]";
 
@@ -35,6 +36,14 @@ async fn main() -> anyhow::Result<()> {
                 println!("cancelled {id}");
             } else {
                 println!("{id} is not waiting or running, nothing to cancel");
+            }
+        }
+        ["resume", id] => {
+            let id: Uuid = id.parse()?;
+            if queue::resume(&pool, id).await? {
+                println!("resumed {id}");
+            } else {
+                println!("{id} is not CRASHED, nothing to resume");
             }
         }
         ["export", id] => {

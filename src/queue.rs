@@ -147,21 +147,99 @@ pub async fn heartbeat(
     Ok(())
 }
 
-pub async fn reap(pool: &PgPool, app_version: &str) -> anyhow::Result<u64> {
+pub async fn reap(pool: &PgPool, app_version: &str, max_recoveries: u32) -> anyhow::Result<u64> {
     let queues: Vec<String> = sqlx::query_scalar(
-        "UPDATE workflows
-         SET status = 'ENQUEUED', executor_id = NULL, lease_expires_at = NULL, updated_at = now()
-         WHERE left(status, 7) = 'RUNNING' AND lease_expires_at < now() AND app_version = $1
-         RETURNING queue_name",
+        "WITH expired AS MATERIALIZED (
+             SELECT w.id, w.crashes, w.crash_step,
+                    COALESCE((SELECT max(step_id) FROM steps WHERE workflow_id = w.id), -1) AS step
+             FROM workflows w
+             WHERE left(w.status, 7) = 'RUNNING' AND w.lease_expires_at < now()
+               AND w.app_version = $1
+             FOR UPDATE OF w SKIP LOCKED
+         ), counted AS (
+             SELECT id, step, CASE WHEN step > crash_step THEN 1 ELSE crashes + 1 END AS crashes
+             FROM expired
+         )
+         UPDATE workflows w
+         SET status = 'ENQUEUED', executor_id = NULL, lease_expires_at = NULL,
+             crashes = c.crashes, crash_step = c.step, updated_at = now()
+         FROM counted c
+         WHERE w.id = c.id AND c.crashes <= $2
+         RETURNING w.queue_name",
     )
     .bind(app_version)
+    .bind(i64::from(max_recoveries))
     .fetch_all(pool)
     .await?;
     let released = queues.len() as u64;
     for queue in BTreeSet::from_iter(queues) {
         notify::wake(pool, queue).await;
     }
+    park_crashed(pool, app_version, max_recoveries).await?;
     Ok(released)
+}
+
+async fn park_crashed(pool: &PgPool, app_version: &str, max_recoveries: u32) -> anyhow::Result<()> {
+    let exhausted: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM workflows w
+         WHERE left(status, 7) = 'RUNNING' AND lease_expires_at < now() AND app_version = $1
+           AND crashes >= $2
+           AND ($2 = 0 OR NOT EXISTS (
+               SELECT 1 FROM steps WHERE workflow_id = w.id AND step_id > w.crash_step))",
+    )
+    .bind(app_version)
+    .bind(i64::from(max_recoveries))
+    .fetch_all(pool)
+    .await?;
+
+    for id in exhausted {
+        let mut tx = pool.begin().await?;
+        let parked: Option<(Option<Uuid>, String)> = sqlx::query_as(
+            "UPDATE workflows w
+             SET status = 'CRASHED', executor_id = NULL, lease_expires_at = NULL,
+                 crashes = crashes + 1, updated_at = now(),
+                 error = format('worker lost %s time(s) in a row without progress', crashes + 1)
+             WHERE id = $1 AND status = 'RUNNING' AND lease_expires_at < now()
+               AND crashes >= $2
+             RETURNING parent_id, error",
+        )
+        .bind(id)
+        .bind(i64::from(max_recoveries))
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((parent, error)) = parked else {
+            continue;
+        };
+        let woken = match parent {
+            Some(parent) => {
+                child::notify_parent(&mut tx, parent, id, None, Some(error.clone())).await?
+            }
+            None => None,
+        };
+        tx.commit().await?;
+        tracing::error!(workflow_id = %id, "workflow stopped, resume it to try again: {error}");
+        if let Some(queue) = woken {
+            notify::wake(pool, queue).await;
+        }
+    }
+    Ok(())
+}
+
+pub async fn resume(pool: &PgPool, id: Uuid) -> anyhow::Result<bool> {
+    let queue: Option<String> = sqlx::query_scalar(
+        "UPDATE workflows
+         SET status = 'ENQUEUED', crashes = 0, error = NULL, not_before = NULL, updated_at = now()
+         WHERE id = $1 AND status = 'CRASHED'
+         RETURNING queue_name",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(queue) = queue else {
+        return Ok(false);
+    };
+    notify::wake(pool, queue).await;
+    Ok(true)
 }
 
 pub async fn release_owned(pool: &PgPool, executor_id: &str) -> anyhow::Result<u64> {

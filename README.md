@@ -49,6 +49,7 @@ worker::run(pool, Arc::new(registry), WorkerConfig::new("orders"), async {
 | Recorded time and randomness | `now`, `random_u64`, `uuid` |
 | Queues, leases and fencing | `queue::enqueue`, `worker::run` |
 | Immediate start inside a worker process | `Worker::start` |
+| Limit on repeated crashes | `WorkerConfig::max_recoveries`, `queue::resume` |
 | Durable sleep | `sleep` |
 | Signals and events | `recv`, `signal::send`, `set_event`, `signal::get_event` |
 | Child workflows | `start_child` |
@@ -84,6 +85,7 @@ Migrations run when you call `durablegres::connect`.
 cargo run --bin durablegres -- list [--waiting | --by-version]
 cargo run --bin durablegres -- signal <workflow-id> <topic> '<json>' [message-id]
 cargo run --bin durablegres -- cancel <workflow-id>
+cargo run --bin durablegres -- resume <workflow-id>
 cargo run --bin durablegres -- export <workflow-id>
 cargo run --bin durablegres -- fork <workflow-id> --from-step <n> [--app-version <version>]
 ```

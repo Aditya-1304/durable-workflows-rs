@@ -1,0 +1,7 @@
+ALTER TABLE workflows
+  ADD COLUMN crashes    INT NOT NULL DEFAULT 0,
+  ADD COLUMN crash_step INT NOT NULL DEFAULT -1;
+
+ALTER TABLE workflows DROP CONSTRAINT workflows_status_check;
+ALTER TABLE workflows ADD CONSTRAINT workflows_status_check
+  CHECK (status IN ('ENQUEUED','RUNNING','SUCCESS','ERROR','NONDETERMINISTIC','CANCELLED','CRASHED'));

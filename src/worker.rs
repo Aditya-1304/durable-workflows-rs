@@ -36,6 +36,7 @@ pub struct WorkerConfig {
     pub heartbeat: Duration,
     pub reap_every: Duration,
     pub shutdown_timeout: Duration,
+    pub max_recoveries: u32,
 }
 
 impl WorkerConfig {
@@ -53,6 +54,7 @@ impl WorkerConfig {
             heartbeat: Duration::from_secs(10),
             reap_every: Duration::from_secs(15),
             shutdown_timeout: Duration::from_secs(30),
+            max_recoveries: 20,
         }
     }
 }
@@ -258,6 +260,7 @@ impl Worker {
             pool.clone(),
             config.app_version.clone(),
             config.reap_every,
+            config.max_recoveries,
         ));
 
         let bell = Arc::new(Notify::new());
@@ -360,11 +363,11 @@ async fn heartbeat_loop(pool: PgPool, config: WorkerConfig, running: Running) {
     }
 }
 
-async fn reaper_loop(pool: PgPool, app_version: String, every: Duration) {
+async fn reaper_loop(pool: PgPool, app_version: String, every: Duration, max_recoveries: u32) {
     let mut tick = tokio::time::interval(every);
     loop {
         tick.tick().await;
-        match queue::reap(&pool, &app_version).await {
+        match queue::reap(&pool, &app_version, max_recoveries).await {
             Ok(0) => {}
             Ok(count) => tracing::warn!(count, "reaped expired leases"),
             Err(e) => tracing::warn!("reaper failed: {e:#}"),
