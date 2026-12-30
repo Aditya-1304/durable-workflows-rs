@@ -4,7 +4,7 @@ use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::{batch::StartWrite, child, failpoint::crash_point, notify, version};
+use crate::{batch::StartWrite, child, failpoint::crash_point, notify, stats, version};
 
 pub(crate) const DEFAULT_MAX_RECOVERIES: u32 = 20;
 
@@ -57,6 +57,7 @@ pub struct Claimed {
     pub input: Value,
     pub epoch: i64,
     pub parent_id: Option<Uuid>,
+    pub(crate) waited: f64,
 }
 
 pub async fn claim(
@@ -82,7 +83,7 @@ pub(crate) async fn claim_with_limit(
 ) -> anyhow::Result<Vec<Claimed>> {
     let claimed = sqlx::query_as::<_, Claimed>(
         "WITH picked AS MATERIALIZED (
-             SELECT id, epoch FROM workflows
+             SELECT id, epoch, GREATEST(updated_at, not_before) AS ready_at FROM workflows
              WHERE status = 'ENQUEUED' AND queue_name = $2 AND app_version = $5
                AND (not_before IS NULL OR not_before <= now())
              ORDER BY priority, created_at
@@ -99,7 +100,8 @@ pub(crate) async fn claim_with_limit(
              updated_at = now()
          FROM picked
          WHERE w.id = picked.id AND picked.epoch + 0 BETWEEN 0 AND 9223372036854775807
-         RETURNING w.id, w.name, w.input, w.epoch, w.parent_id",
+         RETURNING w.id, w.name, w.input, w.epoch, w.parent_id,
+                   EXTRACT(EPOCH FROM now() - picked.ready_at)::float8 AS waited",
     )
     .bind(executor_id)
     .bind(queue)
@@ -236,6 +238,7 @@ async fn park_crashed(pool: &PgPool, app_version: &str) -> anyhow::Result<()> {
             None => None,
         };
         tx.commit().await?;
+        stats::crashed();
         tracing::error!(workflow_id = %id, "workflow stopped, resume it to try again: {error}");
         if let Some(queue) = woken {
             notify::wake(pool, queue).await;
@@ -297,6 +300,7 @@ pub(crate) async fn may_recover(pool: &PgPool, id: Uuid) -> anyhow::Result<bool>
     .fetch_optional(pool)
     .await?;
     if status.as_deref() == Some("CRASHED") {
+        stats::crashed();
         tracing::error!(workflow_id = %id, "workflow stopped after repeated crashes, resume it to try again");
     }
     Ok(status.as_deref() == Some("RUNNING"))

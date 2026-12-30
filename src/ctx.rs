@@ -4,13 +4,23 @@ use crate::failpoint::{crash_point, stamp_epoch};
 use crate::persist;
 use crate::registry::BoxFut;
 use crate::retry::{StepOptions, is_permanent};
+use crate::stats;
 use chrono::{DateTime, Utc};
 use serde::{Serialize, de::DeserializeOwned};
 use sqlx::{PgConnection, PgExecutor, PgPool};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tracing::{Instrument, Span, field::Empty};
 use uuid::Uuid;
 
 const SUSPEND_AFTER: Duration = Duration::from_secs(5);
+
+pub(crate) fn step_span(step_id: i32, name: &str, kind: &str) -> Span {
+    tracing::info_span!("step", step_id, name, kind, attempt = Empty)
+}
 
 #[derive(sqlx::FromRow)]
 pub(crate) struct Entry {
@@ -95,6 +105,22 @@ impl WorkflowCtx {
             return Err(Error::ReplayEnd { step_id }.into());
         }
 
+        let run = self.execute_tx(step_id, name, kind, f);
+        stats::observe_step(step_id, name, kind, run).await
+    }
+
+    async fn execute_tx<T, F>(
+        &self,
+        step_id: i32,
+        name: &str,
+        kind: &str,
+        f: F,
+    ) -> anyhow::Result<T>
+    where
+        T: Serialize + DeserializeOwned,
+        F: for<'c> FnOnce(&'c mut PgConnection) -> BoxFut<'c, anyhow::Result<T>>,
+    {
+        Span::current().record("attempt", 1);
         crash_point!("step.before_run");
         let mut tx = self.pool.begin().await?;
 
@@ -170,6 +196,33 @@ impl WorkflowCtx {
     pub(crate) async fn run_step<T, F, Fut>(
         &mut self,
         name: &str,
+        kind: &'static str,
+        opts: StepOptions,
+        f: F,
+    ) -> anyhow::Result<T>
+    where
+        T: Serialize + DeserializeOwned,
+        F: FnMut(String) -> Fut,
+        Fut: Future<Output = anyhow::Result<T>>,
+    {
+        let step_id = self.next_step;
+        self.next_step += 1;
+
+        if let Some(v) = self.saved_result(step_id, name, kind).await? {
+            return Ok(v);
+        }
+        if self.replay_only {
+            return Err(Error::ReplayEnd { step_id }.into());
+        }
+
+        let run = self.execute_step(step_id, name, kind, opts, f);
+        stats::observe_step(step_id, name, kind, run).await
+    }
+
+    async fn execute_step<T, F, Fut>(
+        &self,
+        step_id: i32,
+        name: &str,
         kind: &str,
         opts: StepOptions,
         mut f: F,
@@ -179,21 +232,12 @@ impl WorkflowCtx {
         F: FnMut(String) -> Fut,
         Fut: Future<Output = anyhow::Result<T>>,
     {
-        let step_id = self.next_step;
-        self.next_step += 1;
         let key = format!("{}:{}", self.workflow_id, step_id);
-
-        if let Some(v) = self.saved_result(step_id, name, kind).await? {
-            return Ok(v);
-        }
-        if self.replay_only {
-            return Err(Error::ReplayEnd { step_id }.into());
-        }
-
         crash_point!("step.before_run");
         let mut attempt: i32 = 0;
         let outcome = loop {
             attempt += 1;
+            Span::current().record("attempt", attempt);
             match f(key.clone()).await {
                 Ok(v) => break Ok(v),
                 Err(e) => {
@@ -205,6 +249,7 @@ impl WorkflowCtx {
                         workflow_id = %self.workflow_id, step_id, step = name, attempt,
                         ?delay, "step failed, retrying: {e:#}"
                     );
+                    stats::retried();
                     tokio::time::sleep(delay).await;
                 }
             }
@@ -250,6 +295,7 @@ impl WorkflowCtx {
         attempts: i32,
     ) -> anyhow::Result<()> {
         let error = error.map(persist::storable);
+        let saving = Instant::now();
         let outcome = match &self.batcher {
             Some(batcher) => {
                 let write = Arc::new(StepWrite {
@@ -281,6 +327,7 @@ impl WorkflowCtx {
                 }
             }
         };
+        stats::step_saved(saving.elapsed());
         let Some(reason) = rejected else {
             crash_point!("checkpoint.after_commit_before_return");
             return Ok(());
@@ -437,6 +484,7 @@ impl WorkflowCtx {
                 let output = serde_json::to_value(wake_at)?;
                 self.save_step(step_id, name, kind, Some(output), None, 1)
                     .await?;
+                stats::step(kind, "ok");
                 crash_point!("sleep.after_record_before_suspend");
                 (wake_at, Some(duration))
             }
@@ -449,7 +497,12 @@ impl WorkflowCtx {
             Some(remaining) => remaining,
             None => self.time_until(wake_at).await?,
         };
-        self.wait_until(wake_at, remaining, "sleep").await
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        self.wait_until(wake_at, remaining, "sleep")
+            .instrument(step_span(step_id, name, kind))
+            .await
     }
 
     async fn time_until(&self, wake_at: DateTime<Utc>) -> anyhow::Result<Duration> {
@@ -552,6 +605,17 @@ impl WorkflowCtx {
             return Err(Error::ReplayEnd { step_id: recv_id }.into());
         }
 
+        let run = self.receive(recv_id, &name, topic, deadline);
+        stats::observe_step(recv_id, &name, "recv", run).await
+    }
+
+    async fn receive<T: DeserializeOwned>(
+        &self,
+        recv_id: i32,
+        name: &str,
+        topic: &str,
+        deadline: DateTime<Utc>,
+    ) -> anyhow::Result<Option<T>> {
         let mut tx = self.pool.begin().await?;
         self.fence(&mut tx).await?;
 
@@ -601,7 +665,7 @@ impl WorkflowCtx {
         )
         .bind(self.workflow_id)
         .bind(recv_id)
-        .bind(&name)
+        .bind(name)
         .bind(output)
         .execute(&mut *tx)
         .await?;
@@ -633,9 +697,19 @@ impl WorkflowCtx {
             return Err(Error::ReplayEnd { step_id }.into());
         }
 
-        let value = serde_json::to_value(value)?;
+        let run = self.save_event(step_id, &name, key, serde_json::to_value(value)?);
+        stats::observe_step(step_id, &name, "event", run).await
+    }
+
+    async fn save_event(
+        &self,
+        step_id: i32,
+        name: &str,
+        key: &str,
+        value: serde_json::Value,
+    ) -> anyhow::Result<()> {
         let mut tx = self.pool.begin().await?;
-        self.checkpoint_in(&mut tx, step_id, &name, "event", None)
+        self.checkpoint_in(&mut tx, step_id, name, "event", None)
             .await?;
 
         sqlx::query(

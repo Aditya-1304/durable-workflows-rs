@@ -2,6 +2,7 @@ use crate::error::Error;
 use serde_json::Value;
 use sqlx::{PgExecutor, PgPool};
 use std::sync::Arc;
+use tracing::{Instrument, Span};
 use uuid::Uuid;
 
 use crate::{
@@ -12,10 +13,14 @@ use crate::{
     notify, persist,
     queue::{self, Claimed},
     registry::Registry,
-    version,
+    stats, version,
 };
 
 pub(crate) const FIRST_EPOCH: i64 = 1;
+
+pub(crate) fn workflow_span(id: Uuid, name: &str, epoch: i64, app_version: &str) -> Span {
+    tracing::info_span!("workflow", workflow_id = %id, name, epoch, app_version)
+}
 
 pub async fn start_workflow(
     pool: &PgPool,
@@ -37,7 +42,9 @@ pub async fn start_workflow(
     .await?;
 
     let ctx = WorkflowCtx::new(pool.clone(), id, 0).without_journal();
-    drive(ctx, registry, name, input, 0, false).await?;
+    drive(ctx, registry, name, input, 0, false)
+        .instrument(workflow_span(id, name, 0, version::DEFAULT))
+        .await?;
     Ok(id)
 }
 
@@ -50,7 +57,9 @@ pub async fn run_workflow(
     epoch: i64,
 ) -> anyhow::Result<()> {
     let ctx = WorkflowCtx::new(pool.clone(), id, epoch);
-    drive(ctx, registry, name, input, epoch, true).await
+    drive(ctx, registry, name, input, epoch, true)
+        .instrument(workflow_span(id, name, epoch, version::DEFAULT))
+        .await
 }
 
 pub(crate) async fn run_claimed(
@@ -94,6 +103,7 @@ async fn drive(
                 return Ok(());
             }
             Some(fenced @ Error::Fenced { .. }) => {
+                stats::fenced();
                 tracing::warn!(workflow_id = %id, "{fenced}");
                 return Ok(());
             }
@@ -113,7 +123,7 @@ async fn drive(
         output,
         error: error.as_deref().map(persist::storable),
     });
-    let Err(e) = complete(&ctx, &write, may_have_parent).await else {
+    let Err(e) = complete(&ctx, name, &write, may_have_parent).await else {
         return Ok(());
     };
     let Some(reason) = persist::rejection(&e) else {
@@ -129,33 +139,36 @@ async fn drive(
             persist::storable(&reason)
         )),
     });
-    complete(&ctx, &write, may_have_parent).await
+    complete(&ctx, name, &write, may_have_parent).await
 }
 
 async fn complete(
     ctx: &WorkflowCtx,
+    name: &str,
     write: &Arc<FinalWrite>,
     may_have_parent: bool,
 ) -> anyhow::Result<()> {
     let pool = &ctx.pool;
-    if may_have_parent {
-        return persist::retry!(finish_child(pool, write).await);
-    }
-
-    let outcome = match &ctx.batcher {
-        Some(batcher) => batcher.finish(write).await,
-        None => Outcome::Unsaved,
+    let saved = if may_have_parent {
+        persist::retry!(finish_child(pool, write).await)?
+    } else {
+        let outcome = match &ctx.batcher {
+            Some(batcher) => batcher.finish(write).await,
+            None => Outcome::Unsaved,
+        };
+        matches!(outcome, Outcome::Saved) || persist::retry!(finish(pool, write).await)?.is_some()
     };
-    if !matches!(outcome, Outcome::Saved) {
-        persist::retry!(finish(pool, write).await)?;
+    match saved {
+        true => stats::finished(name, write.status),
+        false => stats::fenced(),
     }
     Ok(())
 }
 
-async fn finish_child(pool: &PgPool, write: &FinalWrite) -> anyhow::Result<()> {
+async fn finish_child(pool: &PgPool, write: &FinalWrite) -> anyhow::Result<bool> {
     let mut tx = pool.begin().await?;
     let Some(parent) = finish(&mut *tx, write).await? else {
-        return Ok(());
+        return Ok(false);
     };
     let woken = match parent {
         Some(parent) => {
@@ -168,7 +181,7 @@ async fn finish_child(pool: &PgPool, write: &FinalWrite) -> anyhow::Result<()> {
     if let Some(queue) = woken {
         notify::wake(pool, queue).await;
     }
-    Ok(())
+    Ok(true)
 }
 
 async fn finish(

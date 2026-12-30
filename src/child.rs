@@ -5,7 +5,7 @@ use serde_json::Value;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use crate::{ctx::WorkflowCtx, error::Error, failpoint::crash_point, notify, signal};
+use crate::{ctx::WorkflowCtx, error::Error, failpoint::crash_point, notify, signal, stats};
 
 const WAIT_FOREVER: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
 
@@ -76,9 +76,18 @@ impl WorkflowCtx {
             return Err(Error::ReplayEnd { step_id }.into());
         }
 
-        let id = child_id(self.workflow_id, step_id);
-        let input = serde_json::to_value(input)?;
+        let run = self.create_child(step_id, &step_name, name, serde_json::to_value(input)?);
+        stats::observe_step(step_id, &step_name, "child", run).await
+    }
 
+    async fn create_child(
+        &self,
+        step_id: i32,
+        step_name: &str,
+        name: &str,
+        input: Value,
+    ) -> anyhow::Result<ChildHandle> {
+        let id = child_id(self.workflow_id, step_id);
         let mut tx = self.pool.begin().await?;
         let queue: Option<String> = sqlx::query_scalar(
             "INSERT INTO workflows (id, name, input, status, queue_name, priority, parent_id, app_version)
@@ -97,7 +106,7 @@ impl WorkflowCtx {
         crash_point!("child.after_insert_before_record");
 
         let output = serde_json::to_value(id)?;
-        self.checkpoint_in(&mut tx, step_id, &step_name, "child", Some(output))
+        self.checkpoint_in(&mut tx, step_id, step_name, "child", Some(output))
             .await?;
 
         tx.commit().await?;

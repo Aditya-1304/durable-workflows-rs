@@ -17,6 +17,7 @@ pub mod replay;
 pub mod retry;
 pub mod saga;
 pub mod signal;
+mod stats;
 pub mod version;
 pub mod worker;
 

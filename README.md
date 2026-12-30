@@ -5,7 +5,7 @@
 ---
 
 > [!NOTE]
-> durablegres is pre-release and not published on crates.io. APIs and the database schema may change.
+> durablegres is pre-release. APIs and the database schema may change.
 
 ## What is durablegres?
 
@@ -55,26 +55,29 @@ worker::run(pool, Arc::new(registry), WorkerConfig::new("orders"), async {
 | Child workflows | `start_child` |
 | Sagas | `saga_step`, `Saga::compensate` |
 | Versioning | `patched`, `deprecate_patch`, `app_version` |
+| Tracing spans and metrics | `tracing`, `metrics` |
 
 ## Getting started
 
 You need a recent stable Rust toolchain and Docker.
 
 ```sh
-docker run -d --name pg -e POSTGRES_PASSWORD=pg -p 5432:5432 postgres:17
 git clone https://github.com/Aditya-1304/durable-workflows-rs
 cd durable-workflows-rs
+docker compose up -d --wait
 cargo run --example worker -- enqueue 10
 STEP_MS=5000 cargo run --example worker -- work
 ```
 
 Stop the worker mid-run with `pkill -9 -f 'examples/worker work'`, then start it again. Unfinished workflows resume within about 45 seconds, once their lease expires, and finished steps do not run again.
 
+Set `METRICS_ADDR=127.0.0.1:9187` on the worker to serve Prometheus metrics at that address.
+
 To use the library in your own project:
 
 ```toml
 [dependencies]
-durablegres = { git = "https://github.com/Aditya-1304/durable-workflows-rs" }
+durablegres = "0.1.0-alpha.1"
 ```
 
 Migrations run when you call `durablegres::connect`.
@@ -83,6 +86,7 @@ Migrations run when you call `durablegres::connect`.
 
 ```sh
 cargo run --bin durablegres -- list [--waiting | --by-version]
+cargo run --bin durablegres -- show <workflow-id>
 cargo run --bin durablegres -- signal <workflow-id> <topic> '<json>' [message-id]
 cargo run --bin durablegres -- cancel <workflow-id>
 cargo run --bin durablegres -- resume <workflow-id>
@@ -90,7 +94,7 @@ cargo run --bin durablegres -- export <workflow-id>
 cargo run --bin durablegres -- fork <workflow-id> --from-step <n> [--app-version <version>]
 ```
 
-The CLI reads `DATABASE_URL`, which defaults to `postgres://postgres:pg@localhost:5432/postgres`.
+Add `--json` for JSON output. The CLI reads `DATABASE_URL`, which defaults to `postgres://postgres:pg@localhost:5432/postgres`.
 
 ## Examples
 
@@ -105,7 +109,7 @@ The CLI reads `DATABASE_URL`, which defaults to `postgres://postgres:pg@localhos
 - Steps run at least once. Use idempotency keys for external calls.
 - Workflow code must be deterministic.
 - Postgres is a single point of failure.
-- There is no dashboard, metrics, scheduling or rate limiting.
+- There is no dashboard, scheduling, rate limiting, timeouts, parallel steps or streams.
 
 ## License
 

@@ -14,6 +14,7 @@ use tokio::{
     sync::{Notify, Semaphore, oneshot},
     task::JoinSet,
 };
+use tracing::Instrument;
 use uuid::Uuid;
 
 use crate::{
@@ -23,7 +24,7 @@ use crate::{
     notify,
     queue::{self, Claimed, EnqueueOptions},
     registry::Registry,
-    version,
+    stats, version,
 };
 
 #[derive(Debug, Clone)]
@@ -39,6 +40,7 @@ pub struct WorkerConfig {
     pub lease: Duration,
     pub heartbeat: Duration,
     pub reap_every: Duration,
+    pub metrics_every: Duration,
     pub shutdown_timeout: Duration,
     pub max_recoveries: u32,
 }
@@ -57,6 +59,7 @@ impl WorkerConfig {
             lease: Duration::from_secs(30),
             heartbeat: Duration::from_secs(10),
             reap_every: Duration::from_secs(15),
+            metrics_every: Duration::from_secs(5),
             shutdown_timeout: Duration::from_secs(30),
             max_recoveries: queue::DEFAULT_MAX_RECOVERIES,
         }
@@ -118,7 +121,10 @@ pub async fn run(
 }
 
 async fn execute(pool: PgPool, registry: Arc<Registry>, batcher: Batcher, work: Claimed) {
-    let (id, epoch) = (work.id, work.epoch);
+    let (id, name, epoch) = (work.id, work.name.clone(), work.epoch);
+    if epoch == executor::FIRST_EPOCH {
+        stats::started(&name);
+    }
     let run = executor::run_claimed(&pool, &registry, Some(batcher), work);
     let given_up = match catch_panic(run).await {
         Some(Ok(())) => return,
@@ -127,6 +133,7 @@ async fn execute(pool: PgPool, registry: Arc<Registry>, batcher: Batcher, work: 
             queue::release(&pool, id, epoch).await
         }
         None => {
+            stats::panicked(&name);
             tracing::error!(workflow_id = %id, "workflow panicked");
             queue::expire(&pool, id, epoch).await
         }
@@ -160,6 +167,10 @@ impl Worker {
         anyhow::ensure!(
             !config.poll_min.is_zero() && config.poll_min <= config.poll_max,
             "poll_min must be positive and no longer than poll_max"
+        );
+        anyhow::ensure!(
+            !config.metrics_every.is_zero(),
+            "metrics_every must be positive"
         );
         anyhow::ensure!(
             config.claim_batch > 0 && config.write_batch > 0,
@@ -220,6 +231,7 @@ impl Worker {
         let (saved, receiver) = oneshot::channel();
         let (pool, registry) = (inner.pool.clone(), inner.registry.clone());
         let running = inner.running.clone();
+        let version = inner.config.app_version.clone();
         let start = Arc::new(StartWrite {
             id,
             name: name.to_string(),
@@ -249,9 +261,13 @@ impl Worker {
                     input: start.input.clone(),
                     epoch: executor::FIRST_EPOCH,
                     parent_id: None,
+                    waited: 0.0,
                 };
                 drop(start);
-                execute(pool, registry, batcher, work).await;
+                let span = executor::workflow_span(id, &work.name, work.epoch, &version);
+                execute(pool, registry, batcher, work)
+                    .instrument(span)
+                    .await;
             }
         });
         Some(receiver)
@@ -276,6 +292,8 @@ impl Worker {
         let _accepting = Accepting(tasks);
         let mut idle = config.poll_min;
 
+        stats::describe();
+        background.spawn(stats::sample(pool.clone(), config.clone(), slots.clone()));
         background.spawn(heartbeat_loop(
             pool.clone(),
             config.clone(),
@@ -339,18 +357,23 @@ impl Worker {
             };
             while tasks.try_join_next().is_some() {}
             for work in claimed {
+                stats::queue_waited(&config.queue, work.waited);
                 let permit = slots.clone().try_acquire_owned();
                 let slots = slots.clone();
                 let tracked = Tracked::new(running, (work.id, work.epoch));
                 let (pool, registry) = (pool.clone(), registry.clone());
                 let batcher = batcher.clone();
+                let version = config.app_version.clone();
                 tasks.spawn(async move {
                     let _tracked = tracked;
                     let _permit = match permit {
                         Ok(permit) => Ok(permit),
                         Err(_) => slots.acquire_owned().await,
                     };
-                    execute(pool, registry, batcher, work).await;
+                    let span = executor::workflow_span(work.id, &work.name, work.epoch, &version);
+                    execute(pool, registry, batcher, work)
+                        .instrument(span)
+                        .await;
                 });
             }
         }
@@ -394,7 +417,10 @@ async fn reaper_loop(pool: PgPool, app_version: String, every: Duration) {
         tick.tick().await;
         match queue::reap(&pool, &app_version).await {
             Ok(0) => {}
-            Ok(count) => tracing::warn!(count, "reaped expired leases"),
+            Ok(count) => {
+                stats::reaped(count);
+                tracing::warn!(count, "reaped expired leases");
+            }
             Err(e) => tracing::warn!("reaper failed: {e:#}"),
         }
     }

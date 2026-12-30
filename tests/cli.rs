@@ -1,0 +1,110 @@
+use std::process::{Output, Stdio};
+
+use durablegres::{executor, registry::Registry, retry::StepOptions};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tokio::process::Command;
+use uuid::Uuid;
+
+async fn cli(args: &[&str]) -> anyhow::Result<Output> {
+    Ok(Command::new(env!("CARGO_BIN_EXE_durablegres"))
+        .args(args)
+        .output()
+        .await?)
+}
+
+async fn json_from(args: &[&str]) -> anyhow::Result<Value> {
+    let out = cli(args).await?;
+    anyhow::ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(serde_json::from_slice(&out.stdout)?)
+}
+
+async fn setup() -> anyhow::Result<(PgPool, Uuid)> {
+    let url = std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://postgres:pg@localhost:5432/postgres".into());
+    let pool = durablegres::connect(&url).await?;
+    let mut registry = Registry::new();
+    registry.register("shown", |ctx, _: Value| {
+        Box::pin(async move {
+            ctx.start_child("helper", &json!(null)).await?;
+            ctx.step("long", || async { Ok("x".repeat(500)) }).await?;
+            let mut calls = 0;
+            ctx.step_with_options("flaky", StepOptions::retries(3), || {
+                calls += 1;
+                let ok = calls == 2;
+                async move {
+                    anyhow::ensure!(ok, "first call fails");
+                    Ok(())
+                }
+            })
+            .await?;
+            ctx.step("broken", || async {
+                Err::<(), _>(anyhow::anyhow!("card declined"))
+            })
+            .await
+        })
+    });
+    let id = executor::start_workflow(&pool, &registry, "shown", json!({ "n": 1 })).await?;
+    Ok((pool, id))
+}
+
+#[tokio::test]
+async fn show_prints_a_workflow_with_its_steps_and_children() -> anyhow::Result<()> {
+    let (_pool, id) = setup().await?;
+    let id = id.to_string();
+
+    let details = json_from(&["--json", "show", &id]).await?;
+    assert_eq!(details["id"], id.as_str());
+    assert_eq!(details["status"], "ERROR");
+    assert_eq!(details["input"], json!({ "n": 1 }));
+    assert_eq!(details["steps"].as_array().unwrap().len(), 4);
+    assert_eq!(details["steps"][1]["output"], "x".repeat(500));
+    assert_eq!(details["steps"][2]["attempts"], 2);
+    let child = &details["children"][0];
+    assert_eq!(child["name"], "helper");
+
+    let text = String::from_utf8(cli(&["show", &id]).await?.stdout)?;
+    for part in ["ERROR", "(2 attempts)", "error: card declined", "helper"] {
+        assert!(text.contains(part), "no {part} in\n{text}");
+    }
+    assert!(!text.contains(&"x".repeat(100)), "{text}");
+
+    let mut unread = Command::new(env!("CARGO_BIN_EXE_durablegres"))
+        .args(["show", &id])
+        .stdout(Stdio::piped())
+        .spawn()?;
+    drop(unread.stdout.take());
+    assert!(unread.wait().await?.success());
+
+    let child = child["id"].as_str().unwrap();
+    let shown = json_from(&["show", child, "--json"]).await?;
+    assert_eq!(shown["parent_id"], id.as_str());
+    let cancelled = json_from(&["cancel", child, "--json"]).await?;
+    assert_eq!(cancelled, json!({ "id": child, "cancelled": true }));
+    let listed = json_from(&["list", "--json"]).await?;
+    assert!(listed.as_array().is_some_and(|rows| !rows.is_empty()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn wrong_usage_fails_and_help_needs_no_database() -> anyhow::Result<()> {
+    for args in [&["shwo"][..], &["show"], &["list", "--wating"], &[]] {
+        assert_eq!(cli(args).await?.status.code(), Some(2), "{args:?}");
+    }
+    let missing = cli(&["show", &Uuid::new_v4().to_string()]).await?;
+    assert_eq!(missing.status.code(), Some(1));
+
+    for args in [&["--help"][..], &["show", "--help"], &["--version"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_durablegres"))
+            .args(args)
+            .env("DATABASE_URL", "postgres://nobody@127.0.0.1:1/none")
+            .output()
+            .await?;
+        assert!(out.status.success() && !out.stdout.is_empty(), "{args:?}");
+    }
+    Ok(())
+}

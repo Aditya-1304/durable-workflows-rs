@@ -24,6 +24,7 @@ required-features = ["failpoints"]
 anyhow = "1.0.105"
 chrono = { version = "0.4.45", features = ["serde"] }
 fail = "0.5.1"
+metrics = "0.25.1"
 rand = "0.10.4"
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 serde = { version = "1.0.230", features = ["derive"] }
@@ -34,6 +35,9 @@ tokio = { version = "1.54.1", features = ["full"] }
 tracing = "0.1.44"
 tracing-subscriber = "0.3.23"
 uuid = { version = "1.29.3", features = ["serde", "v4", "v5", "v7"] }
+
+[dev-dependencies]
+metrics-exporter-prometheus = { version = "0.19.0", default-features = false, features = ["http-listener"] }
 
 [workspace]
 members = ["bench", "fake-services/payments", "fake-services/travel"]

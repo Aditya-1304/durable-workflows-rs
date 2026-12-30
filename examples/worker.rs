@@ -1,5 +1,6 @@
-use std::{sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
+use metrics_exporter_prometheus::PrometheusBuilder;
 use tokio::signal::unix::{SignalKind, signal};
 
 use durablegres::{
@@ -43,6 +44,12 @@ async fn main() -> anyhow::Result<()> {
             println!("enqueued {count} workflows");
         }
         Some("work") => {
+            if let Ok(address) = std::env::var("METRICS_ADDR") {
+                PrometheusBuilder::new()
+                    .with_http_listener(address.parse::<SocketAddr>()?)
+                    .set_buckets(&[0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 30.0])?
+                    .install()?;
+            }
             let config = WorkerConfig::new("demo");
             println!("worker {} polling", config.executor_id);
             let mut terminate = signal(SignalKind::terminate())?;
