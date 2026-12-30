@@ -23,7 +23,7 @@ async fn json_from(args: &[&str]) -> anyhow::Result<Value> {
     Ok(serde_json::from_slice(&out.stdout)?)
 }
 
-async fn setup() -> anyhow::Result<(PgPool, Uuid)> {
+async fn setup(workflow: &str) -> anyhow::Result<(PgPool, Uuid)> {
     let url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://postgres:pg@localhost:5432/postgres".into());
     let pool = durablegres::connect(&url).await?;
@@ -48,13 +48,20 @@ async fn setup() -> anyhow::Result<(PgPool, Uuid)> {
             .await
         })
     });
-    let id = executor::start_workflow(&pool, &registry, "shown", json!({ "n": 1 })).await?;
+    registry.register("plain", |ctx, _: Value| {
+        Box::pin(async move {
+            ctx.step("fine", || async { Ok(1) }).await?;
+            ctx.step("broken", || async { Err::<(), _>(anyhow::anyhow!("no")) })
+                .await
+        })
+    });
+    let id = executor::start_workflow(&pool, &registry, workflow, json!({ "n": 1 })).await?;
     Ok((pool, id))
 }
 
 #[tokio::test]
 async fn show_prints_a_workflow_with_its_steps_and_children() -> anyhow::Result<()> {
-    let (_pool, id) = setup().await?;
+    let (_pool, id) = setup("shown").await?;
     let id = id.to_string();
 
     let details = json_from(&["--json", "show", &id]).await?;
@@ -68,7 +75,13 @@ async fn show_prints_a_workflow_with_its_steps_and_children() -> anyhow::Result<
     assert_eq!(child["name"], "helper");
 
     let text = String::from_utf8(cli(&["show", &id]).await?.stdout)?;
-    for part in ["ERROR", "(2 attempts)", "error: card declined", "helper"] {
+    for part in [
+        "ERROR",
+        "(2 attempts)",
+        "card declined",
+        "start child helper",
+        "helper",
+    ] {
         assert!(text.contains(part), "no {part} in\n{text}");
     }
     assert!(!text.contains(&"x".repeat(100)), "{text}");
@@ -91,9 +104,78 @@ async fn show_prints_a_workflow_with_its_steps_and_children() -> anyhow::Result<
 }
 
 #[tokio::test]
+async fn short_ids_and_filters_find_workflows() -> anyhow::Result<()> {
+    let (pool, id) = setup("plain").await?;
+    let queue = format!("test-cli-{}", Uuid::new_v4());
+    sqlx::query("UPDATE workflows SET queue_name = $2, app_version = 'theirs' WHERE id = $1")
+        .bind(id)
+        .bind(&queue)
+        .execute(&pool)
+        .await?;
+    let id = id.to_string();
+
+    let shown = json_from(&["show", &id[28..], "--json"]).await?;
+    assert_eq!(shown["id"], id.as_str());
+    json_from(&["show", "last", "--json"]).await?;
+
+    for (status, count) in [("error", 1), ("running", 0), ("waiting", 0)] {
+        let args = ["list", "--queue", &queue, "--status", status, "--json"];
+        let rows = json_from(&args).await?;
+        assert_eq!(rows.as_array().unwrap().len(), count, "{status}");
+    }
+
+    let text = String::from_utf8(cli(&["show", &id]).await?.stdout)?;
+    assert!(text.contains("--from-step 1"), "{text}");
+    let forked = json_from(&["fork", &id[28..], "--from-step", "1", "--json"]).await?;
+    let forked = forked["id"].as_str().unwrap().to_string();
+    let copy = json_from(&["show", &forked, "--json"]).await?;
+    assert_eq!(copy["app_version"], "theirs");
+    cli(&["cancel", &forked]).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_cli_does_not_create_tables() -> anyhow::Result<()> {
+    let (pool, _) = setup("plain").await?;
+    let database = format!("cli_{}", Uuid::new_v4().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
+        .execute(&pool)
+        .await?;
+    let url = std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://postgres:pg@localhost:5432/postgres".into());
+    let (server, _) = url.rsplit_once('/').unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_durablegres"))
+        .arg("list")
+        .env("DATABASE_URL", format!("{server}/{database}"))
+        .output()
+        .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE {database} WITH (FORCE)"
+    )))
+    .execute(&pool)
+    .await?;
+    assert_eq!(out.status.code(), Some(1));
+    let message = String::from_utf8(out.stderr)?;
+    assert!(message.contains("no durablegres tables"), "{message}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn wrong_usage_fails_and_help_needs_no_database() -> anyhow::Result<()> {
     for args in [&["shwo"][..], &["show"], &["list", "--wating"], &[]] {
         assert_eq!(cli(args).await?.status.code(), Some(2), "{args:?}");
+    }
+    for (args, hint) in [
+        (&["shwo", "last"][..], "did you mean show?"),
+        (&["list", "--wating"], "did you mean --waiting?"),
+        (&["fork", "last"], "needs --from-step"),
+        (&["list", "--status", "eror"], "did you mean error?"),
+        (&["show", "abc"], "not a workflow id"),
+        (&["cancel", "last"], "last only works with"),
+        (&["signal", "last", "approval", "yes"], "is not JSON"),
+    ] {
+        let message = String::from_utf8(cli(args).await?.stderr)?;
+        assert!(message.contains(hint), "{args:?}: {message}");
     }
     let missing = cli(&["show", &Uuid::new_v4().to_string()]).await?;
     assert_eq!(missing.status.code(), Some(1));

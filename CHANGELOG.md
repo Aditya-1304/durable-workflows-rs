@@ -1,17 +1,22 @@
 # Changelog
 
-## Unreleased
+## 0.1.0 - 2026-12-30
 
 ### Added
 
 - Tracing spans for every workflow run and executed step.
 - Metrics through the `metrics` crate, sampled every `WorkerConfig::metrics_every`. `examples/worker.rs` serves them to Prometheus when `METRICS_ADDR` is set.
-- `durablegres show`, `--json`, `--help` and `--version`.
+- `durablegres show`, with `--watch` for live updates.
+- Short workflow ids, and filters for `durablegres list`.
+- `--json`, `--version`, and help with examples for every command.
 - `compose.yaml` for a local Postgres.
 
 ### Changed
 
 - The CLI exits with code 2 on wrong usage. It used to exit with 0.
+- The CLI no longer runs migrations. Your application still does.
+- `durablegres fork` keeps the original's `app_version` unless you pass another. It used the CLI's own version.
+- `durablegres list` prints short ids, ages and details, and 20 rows instead of 50.
 
 ## 0.1.0-alpha.1 - 2026-12-30
 

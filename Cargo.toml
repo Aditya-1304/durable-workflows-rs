@@ -1,6 +1,6 @@
 [package]
 name = "durablegres"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 authors = ["Aditya Mandal <mandaladitya1614@gmail.com>"]
@@ -10,7 +10,7 @@ repository = "https://github.com/Aditya-1304/durable-workflows-rs"
 readme = "README.md"
 keywords = ["durable-execution", "workflow", "postgres", "queue", "saga"]
 categories = ["database", "asynchronous"]
-exclude = [".github", "scripts", "docs/demo.*"]
+exclude = [".github", "scripts", "docs/kill-9.*", "docs/tour.*"]
 
 [features]
 failpoints = ["fail/failpoints"]

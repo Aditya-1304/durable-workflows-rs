@@ -5,11 +5,11 @@
 ---
 
 > [!NOTE]
-> durablegres is pre-release. APIs and the database schema may change.
+> APIs and the database schema may change before 1.0.
 
-![A worker is killed with kill -9 and a new worker finishes the order](docs/demo.gif)
+![A worker is killed with kill -9 and a new worker finishes the order](docs/kill-9.gif)
 
-The demo uses a 2 second lease. With the default settings, a killed workflow resumes within about 45 seconds. `scripts/demo.sh` records it again.
+This is [`examples/shop.rs`](examples/shop.rs) with a 2 second lease. With the default settings, a killed workflow resumes within about 45 seconds.
 
 ## What is durablegres?
 
@@ -81,7 +81,7 @@ To use the library in your own project:
 
 ```toml
 [dependencies]
-durablegres = "0.1.0-alpha.1"
+durablegres = "0.1"
 ```
 
 Migrations run when you call `durablegres::connect`.
@@ -89,20 +89,26 @@ Migrations run when you call `durablegres::connect`.
 ## CLI
 
 ```sh
-cargo run --bin durablegres -- list [--waiting | --by-version]
-cargo run --bin durablegres -- show <workflow-id>
-cargo run --bin durablegres -- signal <workflow-id> <topic> '<json>' [message-id]
-cargo run --bin durablegres -- cancel <workflow-id>
-cargo run --bin durablegres -- resume <workflow-id>
-cargo run --bin durablegres -- export <workflow-id>
-cargo run --bin durablegres -- fork <workflow-id> --from-step <n> [--app-version <version>]
+cargo install durablegres
 ```
 
-Add `--json` for JSON output. The CLI reads `DATABASE_URL`, which defaults to `postgres://postgres:pg@localhost:5432/postgres`.
+| Command | Does |
+|---------|------|
+| `durablegres list` | Shows the newest workflows. Filter with `--status`, `--name`, `--queue` and `--limit` |
+| `durablegres show <id>` | Shows one workflow and its steps. `--watch` keeps it updated |
+| `durablegres signal <id> <topic> '<json>'` | Sends a message to a workflow |
+| `durablegres cancel <id>` | Stops a workflow that has not finished |
+| `durablegres resume <id>` | Queues a crashed workflow again |
+| `durablegres fork <id> --from-step <n>` | Copies a workflow and runs it again from a step |
+| `durablegres export <id>` | Prints a workflow as a replay test fixture |
+
+An `<id>` can be the last 8 characters that `list` prints. `show last` shows the newest workflow. Add `--json` for JSON output, and run `durablegres help <command>` for examples.
+
+The CLI reads `DATABASE_URL`, which defaults to `postgres://postgres:pg@localhost:5432/postgres`. It never changes the database schema.
 
 ## Examples
 
-- [`demo`](examples/demo.rs): the order in the recording above.
+- [`shop`](examples/shop.rs): the order in the recording above.
 - [`order`](examples/order.rs): a payment with an idempotency key, plus recovery and replay.
 - [`wallet`](examples/wallet.rs): a transactional step.
 - [`worker`](examples/worker.rs): queue workers.

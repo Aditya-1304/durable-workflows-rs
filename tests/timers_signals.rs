@@ -428,7 +428,11 @@ async fn cli_sends_signals_and_lists_waiting() -> anyhow::Result<()> {
     };
 
     let id_text = id.to_string();
-    assert!(cli(&["list", "--waiting"]).await?.contains(&id_text));
+    assert!(
+        cli(&["list", "--waiting", "--queue", &name])
+            .await?
+            .contains(&id_text[28..])
+    );
 
     worker.stop().await?;
     let send = ["signal", &id_text, "approval", "\"yes\"", &name];
