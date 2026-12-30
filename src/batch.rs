@@ -11,6 +11,7 @@ use uuid::Uuid;
 use crate::{
     executor::FIRST_EPOCH,
     persist::{Backoff, is_rejected},
+    queue::limit_column,
 };
 
 const WRITERS: usize = 4;
@@ -43,6 +44,7 @@ pub(crate) struct StartWrite {
     pub executor_id: String,
     pub lease: Duration,
     pub app_version: String,
+    pub max_recoveries: u32,
 }
 
 pub(crate) enum Outcome {
@@ -181,15 +183,20 @@ impl Write for StartWrite {
         let executors: Vec<_> = writes.iter().map(|w| w.executor_id.as_str()).collect();
         let leases: Vec<_> = writes.iter().map(|w| w.lease.as_secs_f64()).collect();
         let versions: Vec<_> = writes.iter().map(|w| w.app_version.as_str()).collect();
+        let limits: Vec<_> = writes
+            .iter()
+            .map(|w| limit_column(w.max_recoveries))
+            .collect();
 
         sqlx::query_as(
             "INSERT INTO workflows (id, name, input, status, priority, queue_name, executor_id,
-                                    lease_expires_at, app_version, epoch)
+                                    lease_expires_at, app_version, max_recoveries, epoch)
              SELECT id, name, input, 'RUNNING', priority, queue, executor,
-                    now() + make_interval(secs => lease), version, 1
+                    now() + make_interval(secs => lease), version, max_recoveries, 1
              FROM unnest($1::uuid[], $2::text[], $3::jsonb[], $4::int[], $5::text[], $6::text[],
-                         $7::float8[], $8::text[])
-                 AS i (id, name, input, priority, queue, executor, lease, version)
+                         $7::float8[], $8::text[], $9::int[])
+                 AS i (id, name, input, priority, queue, executor, lease, version,
+                       max_recoveries)
              ON CONFLICT (id) DO NOTHING
              RETURNING id, epoch",
         )
@@ -201,6 +208,7 @@ impl Write for StartWrite {
         .bind(executors)
         .bind(leases)
         .bind(versions)
+        .bind(limits)
         .fetch_all(pool)
         .await
     }

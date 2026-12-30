@@ -7,7 +7,7 @@ use std::{
 };
 
 use durablegres::{
-    queue,
+    executor, queue,
     registry::Registry,
     worker::{self, WorkerConfig},
 };
@@ -23,18 +23,30 @@ async fn setup() -> anyhow::Result<(PgPool, String)> {
     Ok((pool, format!("test-recovery-{}", Uuid::new_v4())))
 }
 
-fn spawn(
-    pool: &PgPool,
-    queue: &str,
-    registry: Registry,
-    max_recoveries: u32,
-) -> JoinHandle<anyhow::Result<()>> {
+fn config(queue: &str, max_recoveries: u32) -> WorkerConfig {
     let mut config = WorkerConfig::new(queue);
     config.app_version = queue.to_string();
     config.lease = Duration::from_millis(500);
     config.heartbeat = Duration::from_millis(100);
     config.reap_every = Duration::from_millis(100);
     config.max_recoveries = max_recoveries;
+    config
+}
+
+fn spawn(
+    pool: &PgPool,
+    queue: &str,
+    registry: Registry,
+    max_recoveries: u32,
+) -> JoinHandle<anyhow::Result<()>> {
+    spawn_with(pool, registry, config(queue, max_recoveries))
+}
+
+fn spawn_with(
+    pool: &PgPool,
+    registry: Registry,
+    config: WorkerConfig,
+) -> JoinHandle<anyhow::Result<()>> {
     tokio::spawn(worker::run(
         pool.clone(),
         Arc::new(registry),
@@ -162,7 +174,85 @@ async fn a_parent_sees_its_crashed_child_as_failed() -> anyhow::Result<()> {
     let worker = spawn(&pool, &name, registry, 0);
 
     let (_, error) = wait_until(&pool, id, "ERROR").await?;
-    assert!(error.unwrap().contains("worker lost 1 time(s)"));
+    assert!(error.unwrap().contains("crashed 1 time(s)"));
     worker.abort();
+    Ok(())
+}
+
+fn always_panics() -> Registry {
+    let mut registry = Registry::new();
+    registry.register("poison", |_, _: Value| {
+        Box::pin(async {
+            if true {
+                panic!("poison");
+            }
+            Ok(())
+        })
+    });
+    registry
+}
+
+#[tokio::test]
+async fn another_queues_worker_applies_the_workflows_own_limit() -> anyhow::Result<()> {
+    let (pool, name) = setup().await?;
+    let mut strict = config(&name, 0);
+    strict.lease = Duration::from_secs(600);
+    strict.reap_every = Duration::from_secs(600);
+    let mut lenient = config(&name, 100);
+    lenient.queue = format!("{name}-other");
+
+    let owner = spawn_with(&pool, always_panics(), strict);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let id = enqueue(&pool, &name, "poison").await?;
+    let reaper = spawn_with(&pool, Registry::new(), lenient);
+
+    let (epoch, _) = wait_until(&pool, id, "CRASHED").await?;
+    assert_eq!(epoch, 1);
+    owner.abort();
+    reaper.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn recover_stops_a_workflow_that_keeps_crashing() -> anyhow::Result<()> {
+    let (admin, _) = setup().await?;
+    let database = format!("recover_{}", Uuid::new_v4().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
+        .execute(&admin)
+        .await?;
+    let url = std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://postgres:pg@localhost/postgres".into());
+    let (server, _) = url.rsplit_once('/').unwrap();
+    let pool = durablegres::connect(&format!("{server}/{database}")).await?;
+
+    let start = pool.clone();
+    let run = tokio::spawn(async move {
+        executor::start_workflow(&start, &always_panics(), "poison", json!(null)).await
+    });
+    assert!(run.await.unwrap_err().is_panic());
+    sqlx::query("UPDATE workflows SET max_recoveries = 2")
+        .execute(&pool)
+        .await?;
+    let recover = || {
+        let pool = pool.clone();
+        tokio::spawn(async move { executor::recover(&pool, &always_panics()).await })
+    };
+    for _ in 0..2 {
+        assert!(recover().await.unwrap_err().is_panic());
+    }
+    recover().await??;
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM workflows WHERE status = 'CRASHED'")
+        .fetch_one(&pool)
+        .await?;
+
+    assert!(queue::resume(&pool, id).await?);
+    assert!(recover().await.unwrap_err().is_panic());
+
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE {database} WITH (FORCE)"
+    )))
+    .execute(&admin)
+    .await?;
     Ok(())
 }

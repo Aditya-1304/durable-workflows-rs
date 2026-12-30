@@ -6,6 +6,12 @@ use uuid::Uuid;
 
 use crate::{batch::StartWrite, child, failpoint::crash_point, notify, version};
 
+pub(crate) const DEFAULT_MAX_RECOVERIES: u32 = 20;
+
+pub(crate) fn limit_column(max_recoveries: u32) -> i32 {
+    i32::try_from(max_recoveries).unwrap_or(i32::MAX)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct EnqueueOptions {
     pub id: Option<Uuid>,
@@ -61,6 +67,19 @@ pub async fn claim(
     lease: Duration,
     app_version: &str,
 ) -> anyhow::Result<Vec<Claimed>> {
+    let max = DEFAULT_MAX_RECOVERIES;
+    claim_with_limit(pool, executor_id, queue, limit, lease, app_version, max).await
+}
+
+pub(crate) async fn claim_with_limit(
+    pool: &PgPool,
+    executor_id: &str,
+    queue: &str,
+    limit: i64,
+    lease: Duration,
+    app_version: &str,
+    max_recoveries: u32,
+) -> anyhow::Result<Vec<Claimed>> {
     let claimed = sqlx::query_as::<_, Claimed>(
         "WITH picked AS MATERIALIZED (
              SELECT id, epoch FROM workflows
@@ -75,6 +94,7 @@ pub async fn claim(
              executor_id = $1,
              epoch = w.epoch + 1,
              wait_reason = NULL,
+             max_recoveries = $6,
              lease_expires_at = now() + make_interval(secs => $4),
              updated_at = now()
          FROM picked
@@ -86,6 +106,7 @@ pub async fn claim(
     .bind(limit)
     .bind(lease.as_secs_f64())
     .bind(app_version)
+    .bind(limit_column(max_recoveries))
     .fetch_all(pool)
     .await?;
 
@@ -96,8 +117,8 @@ pub async fn claim(
 pub(crate) async fn insert_running(pool: &PgPool, start: &StartWrite) -> anyhow::Result<bool> {
     let inserted = sqlx::query(
         "INSERT INTO workflows (id, name, input, status, queue_name, priority, app_version,
-                                executor_id, epoch, lease_expires_at)
-         VALUES ($1, $2, $3, 'RUNNING', $4, $5, $6, $7, 1, now() + make_interval(secs => $8))
+                                executor_id, epoch, lease_expires_at, max_recoveries)
+         VALUES ($1, $2, $3, 'RUNNING', $4, $5, $6, $7, 1, now() + make_interval(secs => $8), $9)
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(start.id)
@@ -108,6 +129,7 @@ pub(crate) async fn insert_running(pool: &PgPool, start: &StartWrite) -> anyhow:
     .bind(&start.app_version)
     .bind(&start.executor_id)
     .bind(start.lease.as_secs_f64())
+    .bind(limit_column(start.max_recoveries))
     .execute(pool)
     .await?
     .rows_affected();
@@ -147,48 +169,46 @@ pub async fn heartbeat(
     Ok(())
 }
 
-pub async fn reap(pool: &PgPool, app_version: &str, max_recoveries: u32) -> anyhow::Result<u64> {
+pub async fn reap(pool: &PgPool, app_version: &str) -> anyhow::Result<u64> {
     let queues: Vec<String> = sqlx::query_scalar(
         "WITH expired AS MATERIALIZED (
-             SELECT w.id, w.crashes, w.crash_step,
+             SELECT w.id, w.crashes, w.crash_step, w.max_recoveries,
                     COALESCE((SELECT max(step_id) FROM steps WHERE workflow_id = w.id), -1) AS step
              FROM workflows w
              WHERE left(w.status, 7) = 'RUNNING' AND w.lease_expires_at < now()
                AND w.app_version = $1
              FOR UPDATE OF w SKIP LOCKED
          ), counted AS (
-             SELECT id, step, CASE WHEN step > crash_step THEN 1 ELSE crashes + 1 END AS crashes
+             SELECT id, step, max_recoveries, CASE WHEN step > crash_step THEN 1 ELSE crashes + 1 END AS crashes
              FROM expired
          )
          UPDATE workflows w
          SET status = 'ENQUEUED', executor_id = NULL, lease_expires_at = NULL,
              crashes = c.crashes, crash_step = c.step, updated_at = now()
          FROM counted c
-         WHERE w.id = c.id AND c.crashes <= $2
+         WHERE w.id = c.id AND c.crashes <= c.max_recoveries
          RETURNING w.queue_name",
     )
     .bind(app_version)
-    .bind(i64::from(max_recoveries))
     .fetch_all(pool)
     .await?;
     let released = queues.len() as u64;
     for queue in BTreeSet::from_iter(queues) {
         notify::wake(pool, queue).await;
     }
-    park_crashed(pool, app_version, max_recoveries).await?;
+    park_crashed(pool, app_version).await?;
     Ok(released)
 }
 
-async fn park_crashed(pool: &PgPool, app_version: &str, max_recoveries: u32) -> anyhow::Result<()> {
+async fn park_crashed(pool: &PgPool, app_version: &str) -> anyhow::Result<()> {
     let exhausted: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM workflows w
          WHERE left(status, 7) = 'RUNNING' AND lease_expires_at < now() AND app_version = $1
-           AND crashes >= $2
-           AND ($2 = 0 OR NOT EXISTS (
+           AND crashes >= max_recoveries
+           AND (max_recoveries = 0 OR NOT EXISTS (
                SELECT 1 FROM steps WHERE workflow_id = w.id AND step_id > w.crash_step))",
     )
     .bind(app_version)
-    .bind(i64::from(max_recoveries))
     .fetch_all(pool)
     .await?;
 
@@ -198,13 +218,12 @@ async fn park_crashed(pool: &PgPool, app_version: &str, max_recoveries: u32) -> 
             "UPDATE workflows w
              SET status = 'CRASHED', executor_id = NULL, lease_expires_at = NULL,
                  crashes = crashes + 1, updated_at = now(),
-                 error = format('worker lost %s time(s) in a row without progress', crashes + 1)
+                 error = format('crashed %s time(s) in a row without progress', crashes + 1)
              WHERE id = $1 AND status = 'RUNNING' AND lease_expires_at < now()
-               AND crashes >= $2
+               AND crashes >= max_recoveries
              RETURNING parent_id, error",
         )
         .bind(id)
-        .bind(i64::from(max_recoveries))
         .fetch_optional(&mut *tx)
         .await?;
         let Some((parent, error)) = parked else {
@@ -228,7 +247,7 @@ async fn park_crashed(pool: &PgPool, app_version: &str, max_recoveries: u32) -> 
 pub async fn resume(pool: &PgPool, id: Uuid) -> anyhow::Result<bool> {
     let queue: Option<String> = sqlx::query_scalar(
         "UPDATE workflows
-         SET status = 'ENQUEUED', crashes = 0, error = NULL, not_before = NULL, updated_at = now()
+         SET status = CASE WHEN epoch = 0 THEN 'RUNNING' ELSE 'ENQUEUED' END, crashes = 0, error = NULL, not_before = NULL, updated_at = now()
          WHERE id = $1 AND status = 'CRASHED'
          RETURNING queue_name",
     )
@@ -240,6 +259,47 @@ pub async fn resume(pool: &PgPool, id: Uuid) -> anyhow::Result<bool> {
     };
     notify::wake(pool, queue).await;
     Ok(true)
+}
+
+pub(crate) async fn expire(pool: &PgPool, id: Uuid, epoch: i64) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE workflows SET lease_expires_at = now(), updated_at = now()
+         WHERE id = $1 AND epoch = $2 AND status = 'RUNNING'",
+    )
+    .bind(id)
+    .bind(epoch)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn may_recover(pool: &PgPool, id: Uuid) -> anyhow::Result<bool> {
+    let status: Option<String> = sqlx::query_scalar(
+        "WITH found AS (
+             SELECT id, crashes, crash_step, max_recoveries,
+                    COALESCE((SELECT max(step_id) FROM steps WHERE workflow_id = $1), -1) AS step
+             FROM workflows WHERE id = $1 AND status = 'RUNNING'
+         ), counted AS (
+             SELECT id, step, max_recoveries,
+                    CASE WHEN step > crash_step THEN 1 ELSE crashes + 1 END AS crashes
+             FROM found
+         )
+         UPDATE workflows w
+         SET crashes = c.crashes, crash_step = c.step, updated_at = now(),
+             status = CASE WHEN c.crashes > c.max_recoveries THEN 'CRASHED' ELSE w.status END,
+             error = CASE WHEN c.crashes > c.max_recoveries
+                 THEN format('crashed %s time(s) in a row without progress', c.crashes) END
+         FROM counted c
+         WHERE w.id = c.id AND w.status = 'RUNNING'
+         RETURNING w.status",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    if status.as_deref() == Some("CRASHED") {
+        tracing::error!(workflow_id = %id, "workflow stopped after repeated crashes, resume it to try again");
+    }
+    Ok(status.as_deref() == Some("RUNNING"))
 }
 
 pub async fn release_owned(pool: &PgPool, executor_id: &str) -> anyhow::Result<u64> {

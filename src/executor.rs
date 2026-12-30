@@ -10,7 +10,7 @@ use crate::{
     ctx::WorkflowCtx,
     failpoint::crash_point,
     notify, persist,
-    queue::Claimed,
+    queue::{self, Claimed},
     registry::Registry,
     version,
 };
@@ -213,6 +213,9 @@ pub async fn recover(pool: &PgPool, registry: &Registry) -> anyhow::Result<()> {
     .await?;
 
     for (id, name, input, epoch) in rows {
+        if !queue::may_recover(pool, id).await? {
+            continue;
+        }
         tracing::info!(%id, %name, "recovering workflow");
         run_workflow(pool, registry, id, &name, input, epoch).await?;
     }

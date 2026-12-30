@@ -46,9 +46,10 @@ A workflow that crashes its worker would otherwise be picked up again forever. E
 
 `queue::resume` or `durablegres resume <workflow-id>` puts it back in the queue with a fresh count and its journal intact. A parent that already saw the failure does not see the later result.
 
-- Panics in workflow code count, because the lease then expires. Clean shutdowns, suspensions and database errors that release the workflow do not.
+- A panic is caught, and the workflow's lease ends at once, so it is counted without waiting for a timeout. Clean shutdowns, suspensions and database errors that release the workflow do not.
 - Workflows sharing the crashed process are counted too, so a long step next to one that crashes can also reach the limit.
-- The reaper covers every queue of its `app_version`, so give all workers of a version the same limit.
+- The limit is saved on the workflow when a worker claims or starts it, so workers can use different limits.
+- `executor::recover` counts each recovery the same way, with the default limit. A workflow it stopped runs again at the next `recover` after a resume.
 
 ## Batched writes
 

@@ -1,6 +1,10 @@
 use std::{
     collections::HashSet,
+    future::poll_fn,
+    panic::{AssertUnwindSafe, catch_unwind},
+    pin::pin,
     sync::{Arc, Mutex},
+    task::Poll,
     time::Duration,
 };
 
@@ -54,7 +58,7 @@ impl WorkerConfig {
             heartbeat: Duration::from_secs(10),
             reap_every: Duration::from_secs(15),
             shutdown_timeout: Duration::from_secs(30),
-            max_recoveries: 20,
+            max_recoveries: queue::DEFAULT_MAX_RECOVERIES,
         }
     }
 }
@@ -115,12 +119,32 @@ pub async fn run(
 
 async fn execute(pool: PgPool, registry: Arc<Registry>, batcher: Batcher, work: Claimed) {
     let (id, epoch) = (work.id, work.epoch);
-    if let Err(e) = executor::run_claimed(&pool, &registry, Some(batcher), work).await {
-        tracing::warn!(workflow_id = %id, "releasing workflow: {e:#}");
-        if let Err(e) = queue::release(&pool, id, epoch).await {
-            tracing::error!(workflow_id = %id, "release failed: {e:#}");
+    let run = executor::run_claimed(&pool, &registry, Some(batcher), work);
+    let given_up = match catch_panic(run).await {
+        Some(Ok(())) => return,
+        Some(Err(e)) => {
+            tracing::warn!(workflow_id = %id, "releasing workflow: {e:#}");
+            queue::release(&pool, id, epoch).await
         }
+        None => {
+            tracing::error!(workflow_id = %id, "workflow panicked");
+            queue::expire(&pool, id, epoch).await
+        }
+    };
+    if let Err(e) = given_up {
+        tracing::error!(workflow_id = %id, "release failed: {e:#}");
     }
+}
+
+async fn catch_panic<T>(future: impl Future<Output = T>) -> Option<T> {
+    let mut future = pin!(future);
+    poll_fn(
+        |cx| match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
+            Ok(poll) => poll.map(Some),
+            Err(_) => Poll::Ready(None),
+        },
+    )
+    .await
 }
 
 impl Worker {
@@ -205,6 +229,7 @@ impl Worker {
             executor_id: inner.config.executor_id.clone(),
             lease: inner.config.lease,
             app_version: inner.config.app_version.clone(),
+            max_recoveries: inner.config.max_recoveries,
         });
 
         tasks.spawn(async move {
@@ -260,7 +285,6 @@ impl Worker {
             pool.clone(),
             config.app_version.clone(),
             config.reap_every,
-            config.max_recoveries,
         ));
 
         let bell = Arc::new(Notify::new());
@@ -281,13 +305,14 @@ impl Worker {
             let free = slots.available_permits().max(1);
             let limit = free.min(config.claim_batch) as i64;
 
-            let claimed = queue::claim(
+            let claimed = queue::claim_with_limit(
                 pool,
                 &config.executor_id,
                 &config.queue,
                 limit,
                 config.lease,
                 &config.app_version,
+                config.max_recoveries,
             )
             .await
             .unwrap_or_else(|e| {
@@ -363,11 +388,11 @@ async fn heartbeat_loop(pool: PgPool, config: WorkerConfig, running: Running) {
     }
 }
 
-async fn reaper_loop(pool: PgPool, app_version: String, every: Duration, max_recoveries: u32) {
+async fn reaper_loop(pool: PgPool, app_version: String, every: Duration) {
     let mut tick = tokio::time::interval(every);
     loop {
         tick.tick().await;
-        match queue::reap(&pool, &app_version, max_recoveries).await {
+        match queue::reap(&pool, &app_version).await {
             Ok(0) => {}
             Ok(count) => tracing::warn!(count, "reaped expired leases"),
             Err(e) => tracing::warn!("reaper failed: {e:#}"),

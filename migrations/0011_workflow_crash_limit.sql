@@ -1,0 +1,1 @@
+ALTER TABLE workflows ADD COLUMN max_recoveries INT NOT NULL DEFAULT 20;
