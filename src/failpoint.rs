@@ -1,3 +1,9 @@
+//! Crash injection for the crate's own tests.
+//!
+//! The `failpoints` feature adds named points at which a test can abort the process. It is meant for
+//! testing durablegres itself. Do not enable it in production.
+
+/// Re-exported from the [`fail`] crate. Sets up failpoints for a test.
 pub use fail::FailScenario;
 
 macro_rules! crash_point {

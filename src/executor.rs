@@ -1,3 +1,24 @@
+//! Running workflows without a worker.
+//!
+//! These functions run workflows in the calling task. They suit scripts, tests and programs with a
+//! single process. For anything else, use a [queue] and a [worker](crate::worker),
+//! which take over automatically when a process dies.
+//!
+//! ```no_run
+//! use durablegres::{executor, registry::Registry};
+//!
+//! # async fn example(pool: sqlx::PgPool, registry: Registry) -> anyhow::Result<()> {
+//! // Finish what an earlier process left behind, then start something new.
+//! executor::recover(&pool, &registry).await?;
+//! let id = executor::start_workflow(&pool, &registry, "order", 42.into()).await?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Workflows started this way have no lease. A workflow that suspends in
+//! [`sleep`](crate::ctx::WorkflowCtx::sleep) or [`recv`](crate::ctx::WorkflowCtx::recv) moves to the
+//! queue named `default`, and needs a worker on that queue to continue.
+
 use crate::error::Error;
 use serde_json::Value;
 use sqlx::{PgExecutor, PgPool};
@@ -22,6 +43,15 @@ pub(crate) fn workflow_span(id: Uuid, name: &str, epoch: i64, app_version: &str)
     tracing::info_span!("workflow", workflow_id = %id, name, epoch, app_version)
 }
 
+/// Saves a new workflow and runs it in the calling task.
+///
+/// Returns the workflow id once the run ends, which is when the workflow finishes, fails or suspends.
+/// A failed workflow is not an error here: its status and error are saved in the `workflows` table.
+///
+/// # Errors
+///
+/// Returns an error if `name` is not registered or the database cannot be reached. The workflow may
+/// already be saved by then, and [`recover`] picks it up.
 pub async fn start_workflow(
     pool: &PgPool,
     registry: &Registry,
@@ -48,6 +78,10 @@ pub async fn start_workflow(
     Ok(id)
 }
 
+/// Runs a saved workflow that the caller owns at `epoch`.
+///
+/// [`recover`] and workers do this for you. You need it only to build your own executor on
+/// [`queue::claim`].
 pub async fn run_workflow(
     pool: &PgPool,
     registry: &Registry,
@@ -215,6 +249,16 @@ async fn finish(
     Ok(updated)
 }
 
+/// Runs the workflows that [`start_workflow`] left unfinished when its process died.
+///
+/// Workflows run one after another, oldest first. Only those saved with the version
+/// [`version::DEFAULT`] are included.
+///
+/// Call this at startup, from one process only. These workflows have no lease, so `recover` cannot
+/// tell a workflow that crashed from one that is still running in another process.
+///
+/// Each recovery without progress since the last one counts as a crash. After 20 in a row, the next
+/// one stops the workflow with the status `CRASHED`.
 pub async fn recover(pool: &PgPool, registry: &Registry) -> anyhow::Result<()> {
     let rows: Vec<(Uuid, String, Value, i64)> = sqlx::query_as(
         "SELECT id, name, input, epoch FROM workflows

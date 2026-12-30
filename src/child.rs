@@ -1,3 +1,27 @@
+//! Child workflows.
+//!
+//! A workflow can start other workflows and wait for their results. Children run on the queue like
+//! any other workflow, so starting several of them is the way to run work in parallel.
+//!
+//! ```no_run
+//! use durablegres::ctx::WorkflowCtx;
+//!
+//! async fn import(ctx: &mut WorkflowCtx, files: Vec<String>) -> anyhow::Result<u64> {
+//!     let mut children = Vec::new();
+//!     for file in &files {
+//!         children.push(ctx.start_child("import_file", file).await?);
+//!     }
+//!
+//!     let mut rows = 0;
+//!     for child in &children {
+//!         rows += child.result::<u64>(ctx).await?;
+//!     }
+//!     Ok(rows)
+//! }
+//! ```
+//!
+//! Cancelling a parent does not cancel its children.
+
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -15,11 +39,23 @@ enum Outcome {
     Failure(String),
 }
 
+/// A child workflow started with [`WorkflowCtx::start_child`].
 pub struct ChildHandle {
+    /// The workflow id of the child.
     pub id: Uuid,
 }
 
 impl ChildHandle {
+    /// Waits for the child to finish and returns its output.
+    ///
+    /// The parent is suspended while it waits. You can wait for children in any order, whatever order
+    /// they finish in. Call this once per child: the result is delivered as a message, and a second
+    /// call would wait for another one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::ChildFailed`] if the child failed, was cancelled, or was stopped after repeated
+    /// crashes.
     pub async fn result<T: DeserializeOwned>(&self, ctx: &mut WorkflowCtx) -> anyhow::Result<T> {
         let outcome: Option<Outcome> = ctx.recv(&done_topic(self.id), WAIT_FOREVER).await?;
         match outcome {
@@ -60,6 +96,14 @@ pub(crate) async fn notify_parent(
 }
 
 impl WorkflowCtx {
+    /// Starts a child workflow and returns a handle to it.
+    ///
+    /// The child runs on the parent's queue, with the same priority and `app_version`, so the workers of
+    /// that queue must have `name` registered. It is started once, even if the parent crashes and
+    /// recovers.
+    ///
+    /// This returns as soon as the child is saved. Call [`ChildHandle::result`] to wait for it. If you
+    /// do not need the result, you can drop the handle, and the child keeps running.
     pub async fn start_child<I: Serialize>(
         &mut self,
         name: &str,

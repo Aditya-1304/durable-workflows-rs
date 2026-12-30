@@ -1,3 +1,31 @@
+//! Replay tests from recorded workflows.
+//!
+//! A fixture is the journal of a real workflow saved as JSON. Checking it in a test tells you whether
+//! a code change would break workflows that are already running, before you deploy it.
+//!
+//! Record a fixture with the command line tool:
+//!
+//! ```sh
+//! durablegres export <workflow-id> > tests/fixtures/order.json
+//! ```
+//!
+//! Then replay it against the current code:
+//!
+//! ```no_run
+//! use durablegres::fixture::{self, Fixture};
+//! # use durablegres::registry::Registry;
+//!
+//! # async fn example(pool: sqlx::PgPool, registry: Registry) -> anyhow::Result<()> {
+//! let json = std::fs::read_to_string("tests/fixtures/order.json")?;
+//! let recorded: Fixture = serde_json::from_str(&json)?;
+//! fixture::check(&pool, &registry, &recorded).await?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Fixtures contain the workflow's input and step results. Remove private data before you commit
+//! them.
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::PgPool;
@@ -8,24 +36,41 @@ use crate::{
     replay::{self, ReplayOutcome},
 };
 
+/// A recorded workflow and its journal.
 #[derive(Serialize, Deserialize)]
 pub struct Fixture {
+    /// The registered name of the workflow.
     pub name: String,
+    /// The input the workflow was started with.
     pub input: Value,
+    /// The error the workflow ended with, if it failed.
     pub error: Option<String>,
+    /// The journal, in step order.
     pub steps: Vec<Step>,
 }
 
+/// One journal entry.
 #[derive(Serialize, Deserialize, sqlx::FromRow)]
 pub struct Step {
+    /// The position of the entry in the journal, starting at 0.
     pub step_id: i32,
+    /// The name of the step.
     pub name: String,
+    /// The kind of operation, such as `step`, `tx` or `sleep`.
     pub kind: String,
+    /// The saved result, if the step succeeded.
     pub output: Option<Value>,
+    /// The saved error, if the step failed.
     pub error: Option<String>,
+    /// How many attempts the step took.
     pub attempts: i32,
 }
 
+/// Reads a workflow and its journal from the database.
+///
+/// # Errors
+///
+/// Returns an error if there is no workflow with this id.
 pub async fn export(pool: &PgPool, id: Uuid) -> anyhow::Result<Fixture> {
     let (name, input, error): (String, Value, Option<String>) =
         sqlx::query_as("SELECT name, input, error FROM workflows WHERE id = $1")
@@ -50,6 +95,10 @@ pub async fn export(pool: &PgPool, id: Uuid) -> anyhow::Result<Fixture> {
     })
 }
 
+/// Replays a fixture against the registered code, without running any new steps.
+///
+/// The fixture is written to the database under a temporary id and deleted after the replay, so use a
+/// test database. See [`replay::replay`] for what is compared and which errors are returned.
 pub async fn check(
     pool: &PgPool,
     registry: &Registry,

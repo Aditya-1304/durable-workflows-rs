@@ -1,3 +1,24 @@
+//! Communicating with running workflows.
+//!
+//! Use [`send`] to pass a message to a workflow, which receives it with
+//! [`WorkflowCtx::recv`](crate::ctx::WorkflowCtx::recv). Use [`get_event`] to read a value the workflow
+//! published with [`WorkflowCtx::set_event`](crate::ctx::WorkflowCtx::set_event).
+//!
+//! ```no_run
+//! use std::time::Duration;
+//!
+//! use durablegres::signal;
+//!
+//! # async fn example(pool: sqlx::PgPool, id: uuid::Uuid) -> anyhow::Result<()> {
+//! let message_id = format!("approve-{id}");
+//! signal::send(&pool, id, "approval", true.into(), &message_id).await?;
+//!
+//! let tracking: Option<String> =
+//!     signal::get_event(&pool, id, "tracking", Duration::from_secs(10)).await?;
+//! # Ok(())
+//! # }
+//! ```
+
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sqlx::{PgConnection, PgPool};
@@ -12,6 +33,18 @@ pub(crate) struct Delivery {
     pub woken_queue: Option<String>,
 }
 
+/// Sends a message to a workflow.
+///
+/// The message is saved until the workflow receives it, and wakes the workflow if it is waiting on
+/// `topic`.
+///
+/// `message_id` prevents duplicates. If a message with the same id was already sent, to any workflow,
+/// nothing is sent and the result is `false`. When you retry a failed call, use the same id.
+///
+/// # Errors
+///
+/// Returns an error if the workflow does not exist. Sending to a finished workflow succeeds, but the
+/// message is never received.
 pub async fn send(
     pool: &PgPool,
     workflow_id: Uuid,
@@ -76,6 +109,12 @@ pub(crate) async fn deliver(
     })
 }
 
+/// Reads a value published by a workflow, waiting up to `timeout` for it to appear.
+///
+/// Returns the latest value for `key`, or `None` if none was published in time. A `timeout` of zero
+/// checks once. While waiting, the database is polled every 200 ms.
+///
+/// Call this from outside workflows, or inside a step. The value can change between runs.
 pub async fn get_event<T: DeserializeOwned>(
     pool: &PgPool,
     workflow_id: Uuid,

@@ -13,6 +13,13 @@
 
 ### Changed
 
+- The default `app_version` is now the fixed string `default`. It was the version of durablegres, so upgrading the crate left unfinished workflows without a worker. To move unfinished workflows from 0.1.0-alpha.1, stop the old workers and run:
+
+  ```sql
+  UPDATE workflows SET app_version = 'default'
+  WHERE app_version = '0.1.0-alpha.1' AND status IN ('ENQUEUED', 'RUNNING', 'CRASHED');
+  ```
+
 - The CLI exits with code 2 on wrong usage. It used to exit with 0.
 - The CLI no longer runs migrations. Your application still does.
 - `durablegres fork` keeps the original's `app_version` unless you pass another. It used the CLI's own version.

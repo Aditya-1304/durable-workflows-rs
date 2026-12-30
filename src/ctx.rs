@@ -1,3 +1,30 @@
+//! The workflow context and its durable operations.
+//!
+//! Every workflow function receives a [`WorkflowCtx`]. Its methods are the operations that
+//! durablegres records: steps, timers, messages, events and child workflows.
+//!
+//! ```no_run
+//! use std::time::Duration;
+//!
+//! use durablegres::{ctx::WorkflowCtx, retry::StepOptions};
+//!
+//! # async fn send_invoice(id: u32, key: String) -> anyhow::Result<()> { Ok(()) }
+//! # async fn send_reminder(id: u32) -> anyhow::Result<()> { Ok(()) }
+//! async fn invoice(ctx: &mut WorkflowCtx, id: u32) -> anyhow::Result<bool> {
+//!     ctx.step_with_key_options("send_invoice", StepOptions::retries(5), |key| {
+//!         send_invoice(id, key)
+//!     })
+//!     .await?;
+//!
+//!     let week = Duration::from_secs(7 * 24 * 60 * 60);
+//!     let paid: Option<bool> = ctx.recv("paid", week).await?;
+//!     if paid.is_none() {
+//!         ctx.step("send_reminder", || send_reminder(id)).await?;
+//!     }
+//!     Ok(paid.unwrap_or(false))
+//! }
+//! ```
+
 use crate::batch::{Batcher, Outcome, StepWrite};
 use crate::error::Error;
 use crate::failpoint::{crash_point, stamp_epoch};
@@ -32,6 +59,13 @@ pub(crate) struct Entry {
     attempts: i32,
 }
 
+/// The context of a running workflow.
+///
+/// Operations are matched to the journal by their position, so step names do not have to be unique.
+/// The name and kind are compared on recovery to detect changed code.
+///
+/// Step results are stored as JSON and must implement [`Serialize`] and [`DeserializeOwned`]. Keep
+/// them small: store large data elsewhere and return a reference to it.
 pub struct WorkflowCtx {
     pub(crate) pool: PgPool,
     pub(crate) workflow_id: Uuid,
@@ -43,6 +77,9 @@ pub struct WorkflowCtx {
 }
 
 impl WorkflowCtx {
+    /// Creates a context for a workflow that is owned at `epoch`.
+    ///
+    /// Workers do this for you. You need it only to build your own executor.
     pub fn new(pool: PgPool, workflow_id: Uuid, epoch: i64) -> Self {
         Self {
             pool,
@@ -74,11 +111,37 @@ impl WorkflowCtx {
         Ok(self.journal.get_or_insert_default())
     }
 
+    /// Makes the context answer from the journal only.
+    ///
+    /// The first operation that is not in the journal returns [`Error::ReplayEnd`] instead of running.
+    /// This is what [`replay`](crate::replay::replay) uses.
     pub fn replay_only(mut self) -> Self {
         self.replay_only = true;
         self
     }
 
+    /// Runs a step and saves its result.
+    ///
+    /// If the result is already in the journal, it is returned and `f` is not called. Otherwise `f` is
+    /// attempted once. Use [`step_with_options`](Self::step_with_options) to retry it.
+    ///
+    /// The step can run again if the process dies before the result is saved. If it calls an external
+    /// service, use [`step_with_key`](Self::step_with_key). If it writes to this Postgres database, use
+    /// [`tx_step`](Self::tx_step).
+    ///
+    /// ```no_run
+    /// # use durablegres::ctx::WorkflowCtx;
+    /// # async fn fetch_price(item: &str) -> anyhow::Result<u64> { Ok(1) }
+    /// # async fn example(ctx: &mut WorkflowCtx, item: String) -> anyhow::Result<()> {
+    /// let price = ctx.step("fetch_price", || fetch_price(&item)).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StepFailed`] if `f` fails. The failure is saved too, so the step returns the
+    /// same error on recovery instead of running again.
     pub async fn step<T, F, Fut>(&mut self, name: &str, mut f: F) -> anyhow::Result<T>
     where
         T: Serialize + DeserializeOwned,
@@ -89,6 +152,36 @@ impl WorkflowCtx {
             .await
     }
 
+    /// Runs a step inside a database transaction that also saves its result.
+    ///
+    /// The writes made through the given connection and the step's result commit together, so the writes
+    /// are applied exactly once. This holds only for writes that use that connection: anything else done
+    /// in `f` can happen more than once.
+    ///
+    /// ```no_run
+    /// # use durablegres::ctx::WorkflowCtx;
+    /// # async fn example(ctx: &mut WorkflowCtx, account: i64, amount: i64) -> anyhow::Result<()> {
+    /// ctx.tx_step("debit", |conn| {
+    ///     Box::pin(async move {
+    ///         sqlx::query("UPDATE accounts SET balance = balance - $1 WHERE id = $2")
+    ///             .bind(amount)
+    ///             .bind(account)
+    ///             .execute(conn)
+    ///             .await?;
+    ///         Ok(())
+    ///     })
+    /// })
+    /// .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Keep the step short, since it holds a connection and an open transaction while it runs.
+    ///
+    /// # Errors
+    ///
+    /// If `f` returns an error, the transaction is rolled back, the failure is saved and
+    /// [`Error::StepFailed`] is returned. Transactional steps are not retried.
     pub async fn tx_step<T, F>(&mut self, name: &str, f: F) -> anyhow::Result<T>
     where
         T: Serialize + DeserializeOwned,
@@ -156,6 +249,14 @@ impl WorkflowCtx {
         }
     }
 
+    /// Runs a step with retries.
+    ///
+    /// Works like [`step`](Self::step), but attempts `f` up to
+    /// [`max_attempts`](StepOptions::max_attempts) times. Return an error made with
+    /// [`permanent`](crate::retry::permanent) to stop retrying early.
+    ///
+    /// Attempts are not saved one by one. If the process dies while a step is being retried, the count
+    /// starts again from zero.
     pub async fn step_with_options<T, F, Fut>(
         &mut self,
         name: &str,
@@ -170,6 +271,22 @@ impl WorkflowCtx {
         self.run_step(name, "step", opts, move |_key| f()).await
     }
 
+    /// Runs a step that receives an idempotency key.
+    ///
+    /// The key is the same for every attempt of this step, including attempts after a crash. Pass it to
+    /// the external service, so that a repeated request takes effect once. The service must support
+    /// idempotency keys for this to work.
+    ///
+    /// ```no_run
+    /// # use durablegres::ctx::WorkflowCtx;
+    /// # async fn charge(cents: i64, idempotency_key: String) -> anyhow::Result<String> { Ok(String::new()) }
+    /// # async fn example(ctx: &mut WorkflowCtx, cents: i64) -> anyhow::Result<()> {
+    /// let payment = ctx.step_with_key("charge", |key| charge(cents, key)).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// A workflow copied with [`queue::fork`](crate::queue::fork) gets new keys.
     pub async fn step_with_key<T, F, Fut>(&mut self, name: &str, f: F) -> anyhow::Result<T>
     where
         T: Serialize + DeserializeOwned,
@@ -179,6 +296,10 @@ impl WorkflowCtx {
         self.run_step(name, "step", StepOptions::default(), f).await
     }
 
+    /// Runs a step with an idempotency key and retries.
+    ///
+    /// Combines [`step_with_key`](Self::step_with_key) and
+    /// [`step_with_options`](Self::step_with_options).
     pub async fn step_with_key_options<T, F, Fut>(
         &mut self,
         name: &str,
@@ -433,6 +554,9 @@ impl WorkflowCtx {
         Ok(())
     }
 
+    /// Returns the current time, recorded on the first run.
+    ///
+    /// Use this instead of [`Utc::now`] in workflow code, so that the value is the same on recovery.
     pub async fn now(&mut self) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
         self.run_step(
             "durable::now",
@@ -443,6 +567,7 @@ impl WorkflowCtx {
         .await
     }
 
+    /// Returns a random number, recorded on the first run.
     pub async fn random_u64(&mut self) -> anyhow::Result<u64> {
         self.run_step(
             "durable::random",
@@ -453,6 +578,7 @@ impl WorkflowCtx {
         .await
     }
 
+    /// Returns a random version 4 UUID, recorded on the first run.
     pub async fn uuid(&mut self) -> anyhow::Result<Uuid> {
         self.run_step(
             "durable::uuid",
@@ -463,6 +589,11 @@ impl WorkflowCtx {
         .await
     }
 
+    /// Waits for `duration`.
+    ///
+    /// The wake time is saved on the first run, so a restart does not start the wait over. If more than
+    /// five seconds remain, the workflow is suspended and does not occupy a worker. It continues when a
+    /// worker is free after the wake time, so the wait can be longer than `duration` but not shorter.
     pub async fn sleep(&mut self, duration: Duration) -> anyhow::Result<()> {
         let name = "durable::sleep";
         let kind = "sleep";
@@ -564,6 +695,34 @@ impl WorkflowCtx {
         Ok(())
     }
 
+    /// Waits for a message on `topic`.
+    ///
+    /// Returns the oldest message on the topic that has not been received yet, or `None` if none arrives
+    /// within `timeout`. Each message is received once. Messages sent before this call are kept, so the
+    /// sender does not have to wait for the workflow to reach it.
+    ///
+    /// If no message is waiting, the workflow is suspended until one arrives or the timeout passes. The
+    /// deadline is saved on the first run, so a restart does not extend it.
+    ///
+    /// ```no_run
+    /// # use std::time::Duration;
+    /// # use durablegres::ctx::WorkflowCtx;
+    /// # async fn example(ctx: &mut WorkflowCtx) -> anyhow::Result<()> {
+    /// let day = Duration::from_secs(24 * 60 * 60);
+    /// match ctx.recv::<bool>("approval", day).await? {
+    ///     Some(true) => println!("approved"),
+    ///     Some(false) => println!("rejected"),
+    ///     None => println!("no answer within a day"),
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Send messages with [`signal::send`](crate::signal::send).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the message cannot be deserialized into `T`.
     pub async fn recv<T: DeserializeOwned>(
         &mut self,
         topic: &str,
@@ -681,6 +840,10 @@ impl WorkflowCtx {
         Ok(value)
     }
 
+    /// Publishes a value that code outside the workflow can read.
+    ///
+    /// Use it to report progress or an early result. Setting the same key again replaces the value. Read
+    /// it with [`signal::get_event`](crate::signal::get_event).
     pub async fn set_event<T: Serialize>(&mut self, key: &str, value: &T) -> anyhow::Result<()> {
         let name = format!("durable::set_event:{key}");
         let step_id = self.next_step;

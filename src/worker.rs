@@ -1,3 +1,65 @@
+//! Workers that run workflows from a queue.
+//!
+//! A worker claims workflows from one queue and runs them until it is told to stop. Run as many
+//! workers as you like, in one process or on many machines. They coordinate only through Postgres.
+//!
+//! # Leases
+//!
+//! A worker owns each workflow through a lease, which it extends while the workflow runs. If the
+//! process dies, the lease expires and another worker with the same `app_version` takes over. With
+//! the default settings this takes up to about 45 seconds. For faster recovery, lower
+//! [`lease`](WorkerConfig::lease), [`heartbeat`](WorkerConfig::heartbeat) and
+//! [`reap_every`](WorkerConfig::reap_every).
+//!
+//! A worker that lost its lease cannot save anything more. A step it was running can still finish, at
+//! the same time as the new worker runs that step again, which is one more reason to use idempotency
+//! keys.
+//!
+//! Leases are extended from the same Tokio runtime that runs your steps. Move blocking work to
+//! [`tokio::task::spawn_blocking`], so that it does not hold up the runtime until leases expire.
+//!
+//! # Failures
+//!
+//! | What happens | Result |
+//! |--------------|--------|
+//! | The workflow function returns an error | The workflow ends as `ERROR` |
+//! | The function returns a [`sqlx::Error`], such as a lost connection | The workflow goes back to the queue and is tried again after five seconds |
+//! | The workflow is not registered on this worker | The workflow goes back to the queue and is tried again after five seconds |
+//! | The function panics | Counts as a crash. The workflow runs again after the next lease check |
+//! | The process dies | Counts as a crash. The workflow runs again once its lease expires |
+//!
+//! A `sqlx::Error` counts as an ordinary failure if it reports a problem with the data itself, such as
+//! a violated constraint. An error returned inside a step is always a failure of that step.
+//!
+//! A workflow that crashes repeatedly without completing a step in between is stopped. See
+//! [`WorkerConfig::max_recoveries`].
+//!
+//! # Observability
+//!
+//! Each run of a workflow is a [`tracing`] span named `workflow`, and each step it executes is a span
+//! named `step`.
+//!
+//! Metrics are recorded through the [`metrics`] crate. Install an exporter of your choice to collect
+//! them.
+//!
+//! | Metric | Type | Labels |
+//! |--------|------|--------|
+//! | `durablegres_workflows_started_total` | Counter | `workflow` |
+//! | `durablegres_workflows_finished_total` | Counter | `workflow`, `status` |
+//! | `durablegres_workflow_panics_total` | Counter | `workflow` |
+//! | `durablegres_workflows_crashed_total` | Counter | |
+//! | `durablegres_steps_total` | Counter | `kind`, `result` |
+//! | `durablegres_step_retries_total` | Counter | |
+//! | `durablegres_fenced_total` | Counter | |
+//! | `durablegres_leases_reaped_total` | Counter | |
+//! | `durablegres_step_save_seconds` | Histogram | |
+//! | `durablegres_queue_wait_seconds` | Histogram | `queue` |
+//! | `durablegres_queue_depth` | Gauge | `queue`, `app_version`, `state` |
+//! | `durablegres_slots_busy` | Gauge | `queue` |
+//! | `durablegres_slots` | Gauge | `queue` |
+//! | `durablegres_pool_connections_busy` | Gauge | |
+//! | `durablegres_pool_connections_max` | Gauge | |
+
 use std::{
     collections::HashSet,
     future::poll_fn,
@@ -27,25 +89,71 @@ use crate::{
     stats, version,
 };
 
+/// Settings for a [`Worker`].
+///
+/// Start from [`WorkerConfig::new`] and change what you need:
+///
+/// ```
+/// use std::time::Duration;
+///
+/// use durablegres::worker::WorkerConfig;
+///
+/// let mut config = WorkerConfig::new("orders");
+/// config.concurrency = 50;
+/// config.lease = Duration::from_secs(15);
+/// config.heartbeat = Duration::from_secs(5);
+/// ```
 #[derive(Debug, Clone)]
 pub struct WorkerConfig {
+    /// Identifies this worker as the owner of its workflows. Must be unique per worker. Defaults to a
+    /// random UUID.
     pub executor_id: String,
+    /// The queue to take workflows from.
     pub queue: String,
+    /// The version of the code this worker runs. Only workflows with the same version are claimed.
+    /// Defaults to [`version::DEFAULT`].
+    ///
+    /// See [`version`] for when to set your own.
     pub app_version: String,
+    /// How many workflows run at the same time. Suspended workflows do not count. Defaults to 10.
     pub concurrency: usize,
+    /// The most workflows to claim in one query. A worker never claims more than it has room for.
+    /// Unlimited by default.
     pub claim_batch: usize,
+    /// The most writes from different workflows to group into one transaction. Defaults to 32.
+    ///
+    /// Writes never wait for a group to fill. Set it to 1 to turn grouping off.
     pub write_batch: usize,
+    /// How long to wait before checking an empty queue again. Defaults to 100 ms.
+    ///
+    /// The wait doubles while the queue stays empty, up to [`poll_max`](Self::poll_max). New workflows
+    /// also wake the worker through Postgres notifications.
     pub poll_min: Duration,
+    /// The longest wait between checks of an empty queue. Defaults to 2 seconds.
     pub poll_max: Duration,
+    /// How long the worker owns a workflow without extending the lease. Defaults to 30 seconds.
     pub lease: Duration,
+    /// How often leases are extended. Must be shorter than [`lease`](Self::lease). Defaults to 10
+    /// seconds.
     pub heartbeat: Duration,
+    /// How often to look for expired leases, including those of other workers. Defaults to 15 seconds.
     pub reap_every: Duration,
+    /// How often to sample the queue, slot and connection gauges. Defaults to 5 seconds.
     pub metrics_every: Duration,
+    /// How long running workflows may continue after shutdown begins. Defaults to 30 seconds.
+    ///
+    /// Workflows still running after that are interrupted and returned to the queue.
     pub shutdown_timeout: Duration,
+    /// How many times in a row a workflow may crash without completing a step in between. Defaults to
+    /// 20.
+    ///
+    /// One more crash stops the workflow with the status `CRASHED`. Use
+    /// [`queue::resume`] to try it again.
     pub max_recoveries: u32,
 }
 
 impl WorkerConfig {
+    /// Creates the default settings for a worker on `queue`.
     pub fn new(queue: impl Into<String>) -> Self {
         Self {
             executor_id: Uuid::new_v4().to_string(),
@@ -100,6 +208,39 @@ struct Inner {
     tasks: Tasks,
 }
 
+/// A worker that can also start workflows directly.
+///
+/// Use this instead of [`run`] when the process that creates workflows also runs them.
+/// [`Worker::start`] runs a new workflow at once, without a trip through the queue. Clones share the
+/// same worker.
+///
+/// ```no_run
+/// use std::sync::Arc;
+///
+/// use durablegres::{
+///     registry::Registry,
+///     worker::{Worker, WorkerConfig},
+/// };
+///
+/// # async fn example(pool: sqlx::PgPool, registry: Registry) -> anyhow::Result<()> {
+/// let worker = Worker::new(pool, Arc::new(registry), WorkerConfig::new("orders"))?;
+///
+/// let runner = worker.clone();
+/// let running = tokio::spawn(async move {
+///     runner
+///         .run(async {
+///             let _ = tokio::signal::ctrl_c().await;
+///         })
+///         .await
+/// });
+///
+/// // For example, in a request handler:
+/// let id = worker.start("order", 42.into(), Default::default()).await?;
+///
+/// running.await??;
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone)]
 pub struct Worker(Arc<Inner>);
 
@@ -111,6 +252,33 @@ impl Drop for Accepting<'_> {
     }
 }
 
+/// Runs a worker until `shutdown` completes.
+///
+/// The worker then stops claiming workflows and waits up to
+/// [`shutdown_timeout`](WorkerConfig::shutdown_timeout) for the running ones. Any that remain go back to
+/// the queue, where another worker can claim them at once.
+///
+/// ```no_run
+/// use std::sync::Arc;
+///
+/// use durablegres::{
+///     registry::Registry,
+///     worker::{self, WorkerConfig},
+/// };
+///
+/// # async fn example(pool: sqlx::PgPool, registry: Registry) -> anyhow::Result<()> {
+/// worker::run(pool, Arc::new(registry), WorkerConfig::new("orders"), async {
+///     let _ = tokio::signal::ctrl_c().await;
+/// })
+/// .await?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Errors
+///
+/// Returns an error if the settings are invalid, or if the remaining workflows cannot be returned to
+/// the queue at shutdown. Database errors while running are logged and retried.
 pub async fn run(
     pool: PgPool,
     registry: Arc<Registry>,
@@ -155,6 +323,12 @@ async fn catch_panic<T>(future: impl Future<Output = T>) -> Option<T> {
 }
 
 impl Worker {
+    /// Creates a worker. It does nothing until you call [`run`](Self::run).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the settings are invalid, for example if the heartbeat is not shorter than the
+    /// lease.
     pub fn new(
         pool: PgPool,
         registry: Arc<Registry>,
@@ -186,6 +360,11 @@ impl Worker {
         })))
     }
 
+    /// Starts a workflow and returns its id once it is saved.
+    ///
+    /// The workflow runs in this process if the worker is running, has room, and has the workflow
+    /// registered with the requested version. Otherwise it is added to the worker's queue. Either way it
+    /// is durable once this returns.
     pub async fn start(
         &self,
         name: &str,
@@ -273,6 +452,12 @@ impl Worker {
         Some(receiver)
     }
 
+    /// Runs the worker until `shutdown` completes. See [`run`] for how it shuts down.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if this worker is already running, or if the remaining workflows cannot be
+    /// returned to the queue at shutdown.
     pub async fn run(&self, shutdown: impl Future<Output = ()>) -> anyhow::Result<()> {
         let Inner {
             pool,

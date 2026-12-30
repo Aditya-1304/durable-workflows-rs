@@ -2,6 +2,7 @@ use std::{collections::HashSet, time::Duration};
 
 use durablegres::queue::{EnqueueOptions, claim, enqueue};
 use durablegres::version;
+use durablegres::worker::WorkerConfig;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -30,6 +31,28 @@ async fn enqueue_twice_with_same_id_creates_one_row() -> anyhow::Result<()> {
         .bind(id)
         .execute(&pool)
         .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn default_app_version_is_the_same_in_every_release() -> anyhow::Result<()> {
+    let url = std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://postgres:pg@localhost/postgres".into());
+    let pool = durablegres::connect(&url).await?;
+    let queue = format!("test-version-{}", Uuid::new_v4());
+
+    let id = enqueue(&pool, &queue, "order", json!({}), Default::default()).await?;
+    let saved: String = sqlx::query_scalar("SELECT app_version FROM workflows WHERE id = $1")
+        .bind(id)
+        .fetch_one(&pool)
+        .await?;
+    sqlx::query("DELETE FROM workflows WHERE id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await?;
+
+    assert_eq!(saved, "default");
+    assert_eq!(WorkerConfig::new(&queue).app_version, "default");
     Ok(())
 }
 

@@ -78,7 +78,7 @@ A suspended workflow goes back to the queue with a wake time and holds no memory
 
 ## Versioning
 
-Each workflow records an `app_version`, and only workers with the same version claim it. The default is the crate version and git commit. To run new code against old workflows, keep `app_version` fixed and guard changes with `ctx.patched`.
+Each workflow records an `app_version`, and only workers with the same version claim it. The default is the fixed string `default`, so new code also runs old workflows: guard changes with `ctx.patched`. To keep old workflows on old code, set a new `app_version` for each incompatible release.
 
 ## Tables
 

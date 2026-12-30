@@ -1,3 +1,26 @@
+//! Queues of workflows.
+//!
+//! A queue is a name. It needs no setup: enqueue workflows under a name and run a
+//! [worker](crate::worker) with the same name.
+//!
+//! ```no_run
+//! use durablegres::queue::{self, EnqueueOptions};
+//!
+//! # async fn example(pool: sqlx::PgPool) -> anyhow::Result<()> {
+//! let options = EnqueueOptions {
+//!     priority: -1,
+//!     ..Default::default()
+//! };
+//! let id = queue::enqueue(&pool, "orders", "order", 42.into(), options).await?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! This module also has the operations for managing workflows: [`cancel`], [`resume`] and [`fork`].
+//!
+//! [`claim`], [`heartbeat`], [`release`], [`release_owned`] and [`reap`] are the building blocks of
+//! the worker. You do not need them when you use [`worker::run`](crate::worker::run).
+
 use std::{collections::BTreeSet, time::Duration};
 
 use serde_json::Value;
@@ -12,13 +35,33 @@ pub(crate) fn limit_column(max_recoveries: u32) -> i32 {
     i32::try_from(max_recoveries).unwrap_or(i32::MAX)
 }
 
+/// Options for [`enqueue`] and [`Worker::start`](crate::worker::Worker::start).
 #[derive(Debug, Clone, Default)]
 pub struct EnqueueOptions {
+    /// The workflow id. A new one is generated if this is `None`.
+    ///
+    /// Starting a workflow with an id that already exists does nothing. Choose the id yourself to make
+    /// it safe to repeat the call.
     pub id: Option<Uuid>,
+    /// The priority within the queue. Lower numbers run first. Defaults to 0.
+    ///
+    /// Workflows with the same priority are claimed oldest first.
     pub priority: i32,
+    /// The version of the code that should run this workflow.
+    ///
+    /// Only workers with the same version claim it. If this is `None`, [`enqueue`] uses
+    /// [`version::DEFAULT`] and [`Worker::start`](crate::worker::Worker::start) uses the worker's
+    /// version.
     pub app_version: Option<String>,
 }
 
+/// Adds a workflow to a queue and returns its id.
+///
+/// `name` is the name the workflow is [registered](crate::registry::Registry::register) under, and
+/// `input` is its argument as JSON. The name is not checked here, since the caller does not have to
+/// be a worker.
+///
+/// The workflow is durable once this returns.
 pub async fn enqueue(
     pool: &PgPool,
     queue: &str,
@@ -52,14 +95,24 @@ pub async fn enqueue(
 /// A workflow this worker now owns. `epoch` must accompany every write.
 #[derive(Debug, sqlx::FromRow)]
 pub struct Claimed {
+    /// The workflow id.
     pub id: Uuid,
+    /// The registered name of the workflow.
     pub name: String,
+    /// The input the workflow was started with.
     pub input: Value,
+    /// The number of this claim. It goes up each time the workflow is claimed, and writes with an older
+    /// number are rejected.
     pub epoch: i64,
+    /// The parent workflow, if this is a child.
     pub parent_id: Option<Uuid>,
     pub(crate) waited: f64,
 }
 
+/// Claims up to `limit` workflows that are ready to run.
+///
+/// The caller owns them until `lease` runs out, and must extend it with [`heartbeat`]. Two callers
+/// never claim the same workflow at once.
 pub async fn claim(
     pool: &PgPool,
     executor_id: &str,
@@ -138,6 +191,9 @@ pub(crate) async fn insert_running(pool: &PgPool, start: &StartWrite) -> anyhow:
     Ok(inserted == 1)
 }
 
+/// Returns a claimed workflow to the queue. It can be claimed again after five seconds.
+///
+/// Does nothing if the workflow is no longer owned at `epoch`.
 pub async fn release(pool: &PgPool, id: Uuid, epoch: i64) -> anyhow::Result<()> {
     sqlx::query(
         "UPDATE workflows
@@ -152,6 +208,7 @@ pub async fn release(pool: &PgPool, id: Uuid, epoch: i64) -> anyhow::Result<()> 
     Ok(())
 }
 
+/// Extends the leases of workflows owned by `executor_id` to `lease` from now.
 pub async fn heartbeat(
     pool: &PgPool,
     executor_id: &str,
@@ -171,6 +228,11 @@ pub async fn heartbeat(
     Ok(())
 }
 
+/// Returns workflows with an expired lease to their queues, and reports how many.
+///
+/// Covers every queue, but only workflows with the given version. Workflows that have crashed too
+/// many times in a row without progress are stopped with the status `CRASHED` instead, and are not
+/// counted in the result.
 pub async fn reap(pool: &PgPool, app_version: &str) -> anyhow::Result<u64> {
     let queues: Vec<String> = sqlx::query_scalar(
         "WITH expired AS MATERIALIZED (
@@ -247,6 +309,15 @@ async fn park_crashed(pool: &PgPool, app_version: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Resumes a workflow that was stopped after repeated crashes.
+///
+/// The workflow keeps its journal and gets a fresh crash count. Returns `false` if there is no
+/// workflow with this id and the status `CRASHED`.
+///
+/// If the workflow is a child, its parent has already seen it fail and does not see the later result.
+///
+/// A workflow started with [`executor::start_workflow`](crate::executor::start_workflow) is not
+/// queued. It runs at the next [`executor::recover`](crate::executor::recover).
 pub async fn resume(pool: &PgPool, id: Uuid) -> anyhow::Result<bool> {
     let queue: Option<String> = sqlx::query_scalar(
         "UPDATE workflows
@@ -306,6 +377,9 @@ pub(crate) async fn may_recover(pool: &PgPool, id: Uuid) -> anyhow::Result<bool>
     Ok(status.as_deref() == Some("RUNNING"))
 }
 
+/// Returns every workflow owned by `executor_id` to its queue, and reports how many.
+///
+/// Workers call this when they shut down.
 pub async fn release_owned(pool: &PgPool, executor_id: &str) -> anyhow::Result<u64> {
     let queues: Vec<String> = sqlx::query_scalar(
         "UPDATE workflows
@@ -323,6 +397,13 @@ pub async fn release_owned(pool: &PgPool, executor_id: &str) -> anyhow::Result<u
     Ok(released)
 }
 
+/// Cancels a workflow that has not finished.
+///
+/// Returns `false` if the workflow does not exist or has already stopped.
+///
+/// A step that is already running is not interrupted, but its result is not saved and no further step
+/// is saved after it. Cancelling does not run [compensations](crate::saga) and does not cancel
+/// children. If the workflow is itself a child, its parent sees it fail.
 pub async fn cancel(pool: &PgPool, id: Uuid) -> anyhow::Result<bool> {
     let mut tx = pool.begin().await?;
 
@@ -355,6 +436,19 @@ pub async fn cancel(pool: &PgPool, id: Uuid) -> anyhow::Result<bool> {
     Ok(true)
 }
 
+/// Copies a workflow and runs the copy from a given step.
+///
+/// The new workflow gets the input and the journal entries before `from_step`, and is added to the
+/// same queue with the given version. Use it to run a failed workflow again after fixing the code,
+/// without repeating the earlier steps. The original is not changed. Returns the id of the copy.
+///
+/// Steps that run in the copy get new idempotency keys, so an external call that the original already
+/// made can take effect again.
+///
+/// # Errors
+///
+/// Returns an error if the workflow does not exist, if fewer than `from_step` steps are recorded, or
+/// if a child was started before `from_step` and its result was not received by then.
 pub async fn fork(
     pool: &PgPool,
     source: Uuid,
