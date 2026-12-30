@@ -37,6 +37,7 @@ Environment:
   DATABASE_URL   Default: postgres://postgres:pg@localhost:5432/postgres";
 
 const SHORT: usize = 60;
+const TIME: &str = "%Y-%m-%d %H:%M:%S UTC";
 
 macro_rules! outln {
     ($($text:tt)*) => {
@@ -186,10 +187,10 @@ fn print_details(details: &Details) {
     if w.status == "ENQUEUED"
         && let (Some(reason), Some(until)) = (&w.wait_reason, w.not_before)
     {
-        field("waiting", format!("{reason} until {until:.0}"));
+        field("waiting", format!("{reason} until {}", until.format(TIME)));
     }
-    field("created", format!("{:.3}", w.created_at));
-    field("updated", format!("{:.3}", w.updated_at));
+    field("created", w.created_at.format(TIME));
+    field("updated", w.updated_at.format(TIME));
     field("input", shorten(&w.input.to_string()));
     if let Some(output) = &w.output {
         field("output", shorten(&output.to_string()));

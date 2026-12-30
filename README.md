@@ -7,6 +7,10 @@
 > [!NOTE]
 > durablegres is pre-release. APIs and the database schema may change.
 
+![A worker is killed with kill -9 and a new worker finishes the order](docs/demo.gif)
+
+The demo uses a 2 second lease. With the default settings, a killed workflow resumes within about 45 seconds. `scripts/demo.sh` records it again.
+
 ## What is durablegres?
 
 durablegres is a Rust library for writing workflows that survive crashes and restarts. It needs only Postgres: there is no separate server or orchestrator.
@@ -98,6 +102,7 @@ Add `--json` for JSON output. The CLI reads `DATABASE_URL`, which defaults to `p
 
 ## Examples
 
+- [`demo`](examples/demo.rs): the order in the recording above.
 - [`order`](examples/order.rs): a payment with an idempotency key, plus recovery and replay.
 - [`wallet`](examples/wallet.rs): a transactional step.
 - [`worker`](examples/worker.rs): queue workers.

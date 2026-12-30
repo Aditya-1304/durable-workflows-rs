@@ -10,7 +10,7 @@ repository = "https://github.com/Aditya-1304/durable-workflows-rs"
 readme = "README.md"
 keywords = ["durable-execution", "workflow", "postgres", "queue", "saga"]
 categories = ["database", "asynchronous"]
-exclude = [".github", "scripts"]
+exclude = [".github", "scripts", "docs/demo.*"]
 
 [features]
 failpoints = ["fail/failpoints"]

@@ -1,3 +1,4 @@
 /target
 bench/results/
 docs/*.local.md
+docs/*.mp4
